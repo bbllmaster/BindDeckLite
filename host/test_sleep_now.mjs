@@ -122,6 +122,19 @@ function noWake() {
   };
 }
 
+/** 12 键布局：前 4 颗能唤醒，第 5–12 键全在非 RTC 脚上（含 9/10/11）。 */
+function twelveKeyWake() {
+  return {
+    wake: [0, 1, 2, 3],
+    no_wake: [4, 5, 6, 7, 8, 9, 10, 11].map((i) => ({
+      index: i, pin: i, reason: "non-rtc",
+    })),
+  };
+}
+
+/** 12 键布局的引脚表：12 个输入，前 4 个在 RTC 脚上。 */
+const TWELVE_KEY_PINS = [0, 1, 2, 3, 12, 13, 14, 15, 16, 17, 18, 19];
+
 function makeCfg(over) {
   return Object.assign({
     name: "t1",
@@ -203,7 +216,7 @@ async function loadApp() {
   vm.runInContext(appSrc + `
 globalThis.__host = {
   state, sleepNowGate, renderSleepWake, renderSleepNow, sleepConfirmText,
-  requestSleepNow, sleepWakeData, formatWakeList, fwAtLeast,
+  requestSleepNow, sleepWakeData, formatWakeList, fwAtLeast, applyOtaLock,
 };
 `, sandbox, { filename: "app.js" });
 
@@ -361,6 +374,20 @@ test("OTA 进行中：沿用既有 OTA 锁文案，置灰", async () => {
   assert.equal(host.sleepNowGate().reason, "ui.locked_ota");
 });
 
+test("applyOtaLock：OTA 结束后按门控重算，不会点亮门控不过的按钮", async () => {
+  const { host, registry } = await loadApp();
+  prime(host, { connected: false, ota: { status: "uploading" } });
+
+  host.applyOtaLock();
+  assert.equal(registry["#btnSleepNow"][0].disabled, true, "OTA 中必须置灰");
+
+  // 别的实例结束了 OTA：锁解除，但设备仍未连接 —— 不能因此把按钮点亮。
+  host.state.ota = { status: "done" };
+  host.applyOtaLock();
+  assert.equal(registry["#btnSleepNow"][0].disabled, true, "门控不过（未连接）仍应置灰");
+  assert.equal(host.sleepNowGate().reason, "ui.sleep_gate_offline");
+});
+
 /* ---------------- 用例：确认框 ---------------- */
 
 test("确认框：唤醒名单与 #sleepWake 逐字一致，并点名后果", async () => {
@@ -388,6 +415,29 @@ test("经典 ESP32：ext1 那一档在确认框里写明「需同时按住」，
   assert.match(text, /只有 按键 1 能叫醒它/, "ext0 指定的那一颗才是单键");
   assert.match(text, /需同时按住/, "ext1-all-low 那一档必须写「一起按住」");
   assert.match(text, /按键 2–9/);
+});
+
+test("12 键布局：确认框点名第 10–12 键不可唤醒，与 #sleepWake 逐字一致", async () => {
+  const { host, registry } = await loadApp();
+  prime(host, {
+    cfg: { layout: 0, pins: TWELVE_KEY_PINS.slice() },
+    wake: twelveKeyWake(),
+  });
+
+  host.renderSleepWake();
+  const wakeLine = registry["#sleepWake"][0].textContent;
+  const text = host.sleepConfirmText();
+  const blockedText = host.formatWakeList([9, 10, 11]);
+
+  assert.equal(blockedText, "第 10–12 键", "12 键布局下 9/10/11 应叫第 10–12 键");
+  assert.ok(wakeLine.includes("按键 5–9"), wakeLine);
+  assert.ok(wakeLine.includes(blockedText), wakeLine);
+  assert.ok(text.includes(blockedText),
+    `确认框必须点名不可唤醒的键（实际：${text}）`);
+  assert.ok(text.includes(host.formatWakeList([4, 5, 6, 7, 8])),
+    "第 5–9 键同样要写出来，不能只写 10–12");
+  assert.ok(text.includes(host.formatWakeList([0, 1, 2, 3])),
+    "可唤醒名单仍是同一份数据");
 });
 
 /* ---------------- 用例：请求 ---------------- */
@@ -447,4 +497,20 @@ test("timeout：按「已请求、未确认」提示，不写 error", async () =
   assert.ok(notice);
   assert.match(notice.children[0].textContent, /未收到确认/);
   assert.ok(!notice.classList.contains("bad"), "超时不是错误样式");
+});
+
+test("后端回 disconnected：确认后必须给出提示，不能静默", async () => {
+  const { host, sandbox, registry } = await loadApp();
+  prime(host, {});
+  // app.py request_sleep() 的这一支是 HTTP 200 + ok:false：api() 不抛错，
+  // catch 也进不来，只有显式分支能提示用户。
+  stubSleep(sandbox, { ok: false, result: "disconnected", error: "device not connected" });
+  sandbox.confirm = () => true;
+
+  await host.requestSleepNow();
+
+  const center = registry["#noticeCenter"][0];
+  assert.equal(center.children.length, 1, "点了确认框就必须有一条反馈");
+  assert.match(center.children[0].children[0].textContent, /指令未送出/);
+  assert.ok(center.children[0].classList.contains("bad"), "命令没发出去要显眼");
 });

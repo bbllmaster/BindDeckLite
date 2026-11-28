@@ -239,15 +239,22 @@ def test_route_reports_no_wake_with_200(monkeypatch):
 
 # --- 5. 手动休眠不改配置 ---------------------------------------------------
 
-def test_manual_sleep_does_not_touch_sleep_config(monkeypatch):
-    """WS-707：手动触发是一次性的，CFG:SLEEP 语义与 NVS 一律不动。"""
+def test_manual_sleep_does_not_send_cfg_sleep(monkeypatch):
+    """WS-707：手动休眠只发 CMD:SLEEPNOW，上位机不下发 CFG:SLEEP。
+
+    这里钉的是「上位机这一侧」：设备配置快照不变、请求里没有 CFG:SLEEP。
+    「固件不把 SLEEPNOW 写进 NVS」由固件没有 preferences 调用保证，pytest
+    看不到——别把这条断言当成 NVS 的证明。
+    """
     cfg = _device()
     cfg["sleep"] = {"enabled": True, "minutes": 5}
-    _sent_commands(monkeypatch, reply="SLEEP:ok,wake=13")
+    sent = _sent_commands(monkeypatch, reply="SLEEP:ok,wake=13")
 
     app.request_sleep(DEV, timeout=0.2)
 
     assert app.device_cfg(DEV)["sleep"] == {"enabled": True, "minutes": 5}
+    assert sent == [(DEV, "CMD:SLEEPNOW")], (
+        "手动休眠只发 CMD:SLEEPNOW，不顺手下发 CFG:SLEEP")
     assert "CMD:SLEEPNOW" in app._ACTIVE_DISCONNECT_CMDS, (
         "休眠引起的断开是本站操作，WS-702 的看门狗不能弹「设备掉线」通知")
 

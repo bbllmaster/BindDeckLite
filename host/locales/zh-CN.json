@@ -993,6 +993,7 @@
   "ui.sleep_card": "自动休眠",
   "ui.sleep_confirm": "设备会立即断开蓝牙进入深睡；只有 {list} 能叫醒它。唤醒的那一次按键不保证发键；如果引脚接错，可能只能拔插 USB 恢复。",
   "ui.sleep_confirm_all_low": "{list} 需同时按住才会唤醒。",
+  "ui.sleep_confirm_blocked": "不可唤醒：{list}。",
   "ui.sleep_conn_note": "电脑蓝牙连着设备时不会自动休眠；要现在省电或验证唤醒键，用下面的按钮。",
   "ui.sleep_delay": "延时",
   "ui.sleep_enable": "空闲后进入深度睡眠",

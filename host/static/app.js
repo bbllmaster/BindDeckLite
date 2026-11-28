@@ -2745,6 +2745,12 @@ function sleepConfirmText() {
   if (data.allLow.length) {
     text += t("ui.sleep_confirm_all_low", { list: formatWakeList(data.allLow) });
   }
+  // 12 键布局下的第 10–12 键（以及任何非 RTC 键）按了也不会醒。确认框必须
+  // 点名，不能只写「只有 1–4 能叫醒」让人去猜——猜错就只能拔插 USB。与
+  // `#sleepWake` 共用同一份 data.blocked 与同一个 formatWakeList()。
+  if (data.blocked.length) {
+    text += t("ui.sleep_confirm_blocked", { list: formatWakeList(data.blocked) });
+  }
   return text;
 }
 
@@ -2775,6 +2781,10 @@ async function requestSleepNow() {
       toast(t("ui.sleep_no_wake"));
     } else if (r.result === "timeout") {
       toast(t("ui.sleep_timeout"));
+    } else {
+      // 后端还会返回 disconnected（HTTP 200 + ok:false，api() 不抛错，catch
+      // 也进不来）。没有这一支，用户点完确认框界面一点反应都没有。
+      toast(t("ui.cmd_not_sent_offline"), "bad");
     }
   } catch (e) {
     toast(e.message || String(e), "bad");
@@ -5061,6 +5071,10 @@ function applyOtaLock() {
   });
   // WS-512：提示条的「从设备读取」自己判断连接/OTA，这里只让它重算一次状态。
   renderCfgStatus();
+  // 上面按 busy 一刀切地写 disabled 会盖掉休眠按钮自己的门控：OTA 一结束就会
+  // 点亮一个门控不过的按钮。按当前事实重算一次，OTA 期间也一样置灰（门控里
+  // 也判 otaBusy()）。
+  renderSleepNow();
 }
 
 async function pollOta() {
