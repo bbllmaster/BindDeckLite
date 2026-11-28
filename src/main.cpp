@@ -53,7 +53,7 @@
 
 // === Identity =============================================================
 
-#define FW_VERSION "1.3.14"  // WS-672: 双击第 10 个输入进配网可关（CFG:GESTURE）；1.3.13 为 WS-661
+#define FW_VERSION "1.3.15"  // WS-707: 手动休眠 CMD:SLEEPNOW（回 SLEEP:ok / SLEEP:no_wake）；1.3.14 为 WS-672
 
 #define FW_MODEL   "Lite"
 
@@ -351,6 +351,14 @@ static bool g_encSeenIdle = false;
 // preferences access and keeping BLE/notify out of unsafe contexts.
 enum BootReq : uint8_t { BOOT_NONE = 0, BOOT_CFG = 1, BOOT_REBOOT = 2 };
 static BootReq g_bootReq = BOOT_NONE;
+
+// WS-707: deferred manual sleep. CMD:SLEEPNOW (NimBLE host task) only arms this
+// flag; loop() arms the wake sources, answers SLEEP:ok / SLEEP:no_wake and then
+// calls esp_deep_sleep_start(). Sleeping from the BLE callback would tear the
+// stack down mid-notify, so the reply the host is waiting for would never leave.
+// Separate from g_bootReq on purpose: a sleep is not a reboot, and a lone
+// "BOOT_NONE"-style enum member would make the two paths easy to confuse.
+static volatile bool g_sleepReq = false;
 
 // WS-551: portal "退出配网并重启". POST /exit answers immediately and only arms
 // this deadline — the WebServer callback must not reset the chip before the
@@ -3592,6 +3600,11 @@ static void processCommand(String data) {
   } else if (data.startsWith("CMD:REBOOT")) {
     // WS-366: same deferral as BOOT_CFG — never restart from the NimBLE task.
     g_bootReq = BOOT_REBOOT;
+  } else if (data.startsWith("CMD:SLEEPNOW")) {
+    // WS-707: "sleep now" from the device page. Deferred like CMD:REBOOT: only
+    // loop() may enter deep sleep (see g_sleepReq). No NVS write, so the
+    // configured CFG:SLEEP values stay untouched - this is a one-shot.
+    g_sleepReq = true;
   } else if (data.startsWith("CMD:CLEARBOND")) {
     // WS-321: drop the persisted host binding so a new central can become the
     // HID primary. WS-419d: the link of the host that owned it is dropped too -
@@ -3919,6 +3932,82 @@ static void logWakeSource() {
   log_e("[sleep] wake cause=%d", (int)cause);
 }
 
+// === Deep-sleep entry (WS-542 / WS-707) ===================================
+// The one place that arms the wake sources and puts the chip to sleep. Two
+// callers only: the idle timeout in loop() ("timeout") and CMD:SLEEPNOW via
+// loop() ("host"). Sharing the code is the point - a manual sleep must never
+// arm a different pin set than the automatic one, and every failure path below
+// keeps the deck awake instead of sleeping without a wake source.
+//
+// WS-707: `reason` also decides what the host hears. The automatic path stays
+// silent; a host request is answered with SLEEP:ok,wake=<pins> *before* the
+// chip dies, or SLEEP:no_wake when the deck refuses and keeps running.
+static void enterDeepSleep(const char* reason) {
+  const bool manual = (strcmp(reason, "host") == 0);
+  uint64_t wakeMask = wakePinMask();
+  if (!wakeMask) {
+    log_e("[sleep] skipped: no wake pin");
+    if (manual) sendToHost("SLEEP:no_wake");   // still awake, say so
+    g_lastActivity = millis();   // retry after another full timeout, no log spam
+    return;
+  }
+#ifdef TARGET_ESP32C3
+  esp_err_t rc = esp_deep_sleep_enable_gpio_wakeup(wakeMask, ESP_GPIO_WAKEUP_GPIO_LOW);
+#else
+  // ext1 covers every RTC GPIO at once; ALL_LOW keeps the "press = GND"
+  // wiring of the keys (internal pull-ups are held through deep sleep).
+  // ALL_LOW means *all* of them must be low, so it is armed for the
+  // "press everything" case only - ext0 below is what makes a single key
+  // press wake the deck.
+  esp_err_t rc = esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ALL_LOW);
+  int keyPin = firstWakeInputPin(wakeMask);
+  if (rc == ESP_OK && keyPin >= 0) {
+    g_ext0WakePin = keyPin;
+    rc = esp_sleep_enable_ext0_wakeup((gpio_num_t)keyPin, 0);
+    if (rc != ESP_OK) g_ext0WakePin = -1;
+  }
+#endif
+  if (rc != ESP_OK) {
+    log_e("[sleep] wake source failed rc=%d", (int)rc);
+    // Same answer as "no wake pin": this deck did NOT sleep. Only the two
+    // documented replies exist, and staying awake is the part the UI acts on.
+    if (manual) sendToHost("SLEEP:no_wake");
+    g_lastActivity = millis();
+    return;
+  }
+  // Keep the RTC pull-up enabled on every wake pin: a pressed key pulls
+  // the line to GND and wakes the chip, while a floating line would wake
+  // it immediately (the deck would reboot in a loop, never sleeping).
+  // The classic ESP32 needs this explicitly - its RTC IO owns the pad
+  // while the digital domain is off. The C3's RTC IO has no pull
+  // resistors at all (SOC_RTCIO_INPUT_OUTPUT_SUPPORTED = 0); its keys
+  // keep working through the GPIO configuration the board boots with.
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
+  for (int pin = 0; pin < 64; pin++) {
+    if (!(wakeMask & (1ULL << pin))) continue;
+    rtc_gpio_pullup_en((gpio_num_t)pin);
+    rtc_gpio_pulldown_dis((gpio_num_t)pin);
+  }
+#endif
+  if (manual) {
+    // Reply first, then let the notify leave the radio: the link dies the
+    // instant the chip sleeps, so this order is not optional (WS-707).
+    sendToHost(String("SLEEP:ok,wake=") + wakePinList(wakeMask));
+    delay(250);
+    log_e("[sleep] requested by host wake_gpio=%s", wakePinList(wakeMask).c_str());
+  } else {
+    log_e("[sleep] enter timeout=%lums wake_gpio=%s",
+          sleepTimeoutMs, wakePinList(wakeMask).c_str());
+  }
+#ifndef TARGET_ESP32C3
+  // Name the ext0 key explicitly: on this chip it is the only input that
+  // wakes the deck when pressed alone.
+  log_e("[sleep] single-key wake gpio=%d", g_ext0WakePin);
+#endif
+  delay(100);
+  esp_deep_sleep_start();
+}
+
 // === setup / loop =========================================================
 void setup() {
   Serial.begin(115200);
@@ -4213,6 +4302,21 @@ void loop() {
     ESP.restart();
   }
 
+  // ---- WS-707: deferred manual sleep -------------------------------------
+  // Armed by CMD:SLEEPNOW on the NimBLE task. Consumed here, before the OTA /
+  // config-mode early returns, so a request that cannot be honoured is dropped
+  // instead of firing later behind the user's back.
+  if (g_sleepReq) {
+    g_sleepReq = false;
+    if (g_configMode || g_otaMode) {
+      // Sleeping would end the portal / abort the flash write mid-image.
+      log_e("[sleep] request dropped (config=%d ota=%d)",
+            (int)g_configMode, (int)g_otaMode);
+    } else {
+      enterDeepSleep("host");
+    }
+  }
+
   // ---- WS-410: deferred bond/BLE work ----------------------------------
   // Armed by onDisconnect self-heal or CMD:CLEARBOND (both run on the NimBLE
   // task, where an HCI unpair + NVS write is unsafe). Drain it here on the
@@ -4381,59 +4485,8 @@ void loop() {
   // ---- deep sleep --------------------------------------------------------
   if (bleKeyboard.isConnected()) g_lastActivity = millis();
   if (!g_configMode && sleepEnabled && (millis() - g_lastActivity >= sleepTimeoutMs)) {
-    // WS-542: the wake sources are the RTC-capable pins of the *active* inputs
-    // (see isWakeCapablePin()). Sleeping without a registered wake source is
-    // what bricked the classic board until v1.3.8, so every failure path below
-    // keeps the deck awake and just logs why.
-    uint64_t wakeMask = wakePinMask();
-    if (!wakeMask) {
-      log_e("[sleep] skipped: no wake pin");
-      g_lastActivity = millis();   // retry after another full timeout, no log spam
-    } else {
-#ifdef TARGET_ESP32C3
-      esp_err_t rc = esp_deep_sleep_enable_gpio_wakeup(wakeMask, ESP_GPIO_WAKEUP_GPIO_LOW);
-#else
-      // ext1 covers every RTC GPIO at once; ALL_LOW keeps the "press = GND"
-      // wiring of the keys (internal pull-ups are held through deep sleep).
-      // ALL_LOW means *all* of them must be low, so it is armed for the
-      // "press everything" case only - ext0 below is what makes a single key
-      // press wake the deck.
-      esp_err_t rc = esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ALL_LOW);
-      int keyPin = firstWakeInputPin(wakeMask);
-      if (rc == ESP_OK && keyPin >= 0) {
-        g_ext0WakePin = keyPin;
-        rc = esp_sleep_enable_ext0_wakeup((gpio_num_t)keyPin, 0);
-        if (rc != ESP_OK) g_ext0WakePin = -1;
-      }
-#endif
-      if (rc != ESP_OK) {
-        log_e("[sleep] wake source failed rc=%d", (int)rc);
-        g_lastActivity = millis();
-      } else {
-        // Keep the RTC pull-up enabled on every wake pin: a pressed key pulls
-        // the line to GND and wakes the chip, while a floating line would wake
-        // it immediately (the deck would reboot in a loop, never sleeping).
-        // The classic ESP32 needs this explicitly - its RTC IO owns the pad
-        // while the digital domain is off. The C3's RTC IO has no pull
-        // resistors at all (SOC_RTCIO_INPUT_OUTPUT_SUPPORTED = 0); its keys
-        // keep working through the GPIO configuration the board boots with.
-#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
-        for (int pin = 0; pin < 64; pin++) {
-          if (!(wakeMask & (1ULL << pin))) continue;
-          rtc_gpio_pullup_en((gpio_num_t)pin);
-          rtc_gpio_pulldown_dis((gpio_num_t)pin);
-        }
-#endif
-        log_e("[sleep] enter timeout=%lums wake_gpio=%s",
-              sleepTimeoutMs, wakePinList(wakeMask).c_str());
-#ifndef TARGET_ESP32C3
-        // Name the ext0 key explicitly: on this chip it is the only input that
-        // wakes the deck when pressed alone.
-        log_e("[sleep] single-key wake gpio=%d", g_ext0WakePin);
-#endif
-        delay(100);
-        esp_deep_sleep_start();
-      }
-    }
+    // WS-542 / WS-707: arming + the "never without a wake source" rule live in
+    // enterDeepSleep(), shared with the manual CMD:SLEEPNOW path.
+    enterDeepSleep("timeout");
   }
 }

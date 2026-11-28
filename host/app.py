@@ -942,6 +942,21 @@ _sysinfo_lock = threading.RLock()
 # How long CMD:SYSINFO may take before we call the firmware "unsupported".
 SYSINFO_TIMEOUT = 2.0
 
+# WS-707: one pending SLEEP:* wait per device (same cross-thread hand-over as
+# _sysinfo_windows): the BLE line callback runs on another thread than the
+# Flask route that waits for the reply.
+_sleep_windows: dict = {}
+_sleep_lock = threading.RLock()
+
+# First firmware with CMD:SLEEPNOW and the SLEEP: replies (WS-707). An older
+# deck ignores the command silently, so the host must not even send it.
+SLEEP_MIN_VERSION = "1.3.15"
+# How long to wait for SLEEP:ok / SLEEP:no_wake. The deck answers and then
+# sleeps ~250 ms later; the reply can be lost in that window, so a timeout is
+# "requested, unconfirmed" (the link drop + reset=8 on wake are the real
+# evidence), never "the command failed".
+SLEEP_CONFIRM_TIMEOUT = 2.0
+
 # Free-heap warning threshold for the device card (WS-445). Deliberately
 # conservative: a C3 running BLE + OTA dips well below this during a push, so
 # anything under ~20 KB at rest means an OTA is likely to fail.
@@ -1121,6 +1136,55 @@ class SysinfoWindow:
     def result(self):
         with self._lock:
             return self.payload
+
+
+class SleepWindow:
+    """Captures the single ``SLEEP:`` answer to one ``CMD:SLEEPNOW`` (WS-707).
+
+    Same hand-over as :class:`SysinfoWindow`: the BLE line callback and the
+    Flask route run on different threads. Unlike a capability probe a missing
+    answer is not a verdict here — deep sleep kills the link right after the
+    notify, so the reply is allowed to be lost.
+
+    ``result`` is ``("ok", "13,12")`` / ``("no_wake", "")`` / ``(None, "")``;
+    an unknown payload keeps waiting instead of pretending to be an answer.
+    """
+
+    def __init__(self, dev_id: str):
+        self.dev_id = dev_id
+        self.result_value = None
+        self.wake = ""
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+
+    def on_payload(self, payload: str):
+        text = str(payload or "").strip()
+        result, wake = None, ""
+        if text == "no_wake" or text.startswith("no_wake,"):
+            result = "no_wake"
+        elif text == "ok" or text.startswith("ok,"):
+            result = "ok"
+            # ``wake=`` carries a *comma separated* GPIO list ("13,12"), so the
+            # payload is split once — splitting on every comma would cut it at
+            # the first pin.
+            rest = text[len("ok"):].lstrip(",").strip()
+            if rest.startswith("wake="):
+                wake = rest[len("wake="):].strip()
+        else:
+            return  # unrecognised: this is not the answer we are waiting for
+        with self._lock:
+            # First answer wins, like SysinfoWindow.
+            if self.result_value is None:
+                self.result_value = result
+                self.wake = wake
+        self._done.set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._done.wait(timeout)
+
+    def result(self):
+        with self._lock:
+            return self.result_value, self.wake
 
 
 class OtaWindow:
@@ -1867,7 +1931,9 @@ LINK_RECOVERY_DEDUPE_S = 5.0
 
 # Commands after which a disconnect is *expected*: the deck reboots or drops
 # the bond.  Their log line gets 「（本站操作触发）」 and never notifies.
-_ACTIVE_DISCONNECT_CMDS = ("CMD:REBOOT", "CMD:BOOT_CFG", "CMD:CLEARBOND")
+# WS-707: a manual deep sleep drops the link on purpose, exactly like a reboot.
+_ACTIVE_DISCONNECT_CMDS = ("CMD:REBOOT", "CMD:BOOT_CFG", "CMD:CLEARBOND",
+                           "CMD:SLEEPNOW")
 
 # key (dev_id or BLE address) -> {"connected", "since", "notified_at", "noticed", "name"}
 _link_state = {}
@@ -2411,6 +2477,16 @@ def _on_line(dev_id: str, line: str):
             event, box = pending
             box["value"] = raw
             event.set()
+        return
+    if line.startswith("SLEEP:"):
+        # WS-707: answer to CMD:SLEEPNOW. Only the pending request records it —
+        # the deck drops the link right afterwards, so nobody else can.
+        # A line that arrives with no request pending (a duplicate reply) is
+        # simply dropped; it is not an event worth a log row.
+        with _sleep_lock:
+            pending = _sleep_windows.get(dev_id)
+        if pending is not None:
+            pending.on_payload(line[len("SLEEP:"):])
         return
     if line.startswith("ENC:"):
         parts = line.split(":")
@@ -3389,6 +3465,66 @@ def sysinfo_snapshot() -> dict:
     """Copy of the cached samples, for /api/status (additive field)."""
     with _sysinfo_lock:
         return {k: dict(v) for k, v in _sysinfo.items()}
+
+
+def sleep_available(cfg: dict) -> bool:
+    """Whether this deck's firmware speaks ``CMD:SLEEPNOW`` (WS-707).
+
+    Decided by the *stored* firmware version, which arrives on ``VERSION:``.
+    No version yet (never read / never connected) counts as "not supported" —
+    the UI then greys the button out instead of firing a command an unknown
+    deck would ignore.
+    """
+    version = ((cfg or {}).get("fw") or {}).get("version", "")
+    return bool(version) and online_update.version_at_least(version, SLEEP_MIN_VERSION)
+
+
+def request_sleep(dev_id: str, timeout: float = SLEEP_CONFIRM_TIMEOUT) -> dict:
+    """Ask one deck to enter deep sleep now (``CMD:SLEEPNOW``, WS-707).
+
+    Returns ``{"ok", "result", "wake"}`` where ``result`` is one of:
+
+    * ``ok``            — the deck answered ``SLEEP:ok,wake=…``; it is asleep
+                          (the link is dropping / already gone);
+    * ``no_wake``       — it refused (``SLEEP:no_wake``) and keeps running;
+    * ``timeout``       — no answer within *timeout*. **Not an error**: the
+                          reply races the deep-sleep entry and is allowed to be
+                          lost, so this only means "requested, unconfirmed";
+    * ``unsupported``   — firmware older than 1.3.15: no command was sent;
+    * ``disconnected``  — nothing reached the deck (link down).
+
+    ``wake`` is the raw ``wake=`` payload of an ``ok`` answer ("13,12": the
+    GPIOs the deck armed) and ``""`` otherwise.
+    """
+    if not dev_id:
+        return {"ok": False, "result": "disconnected", "wake": ""}
+    if not sleep_available(device_cfg(dev_id)):
+        # Backstop for a stale page: the button is already disabled, but an old
+        # front-end must not put a 1.3.14 deck in front of an unknown command.
+        return {"ok": False, "result": "unsupported", "wake": ""}
+
+    window = SleepWindow(dev_id)
+    with _sleep_lock:
+        _sleep_windows[dev_id] = window
+    try:
+        sent = send(dev_id, "CMD:SLEEPNOW")
+        if not (sent or {}).get("sent"):
+            return {"ok": False, "result": "disconnected", "wake": ""}
+        confirmed = window.wait(timeout)
+        result, wake = window.result()
+    finally:
+        with _sleep_lock:
+            if _sleep_windows.get(dev_id) is window:
+                del _sleep_windows[dev_id]
+
+    if not confirmed:
+        add_event("device", t("log.sleep_unconfirmed"), dev_id)
+        return {"ok": False, "result": "timeout", "wake": ""}
+    if result == "no_wake":
+        add_event("device", t("log.sleep_no_wake"), dev_id, "warn")
+        return {"ok": False, "result": "no_wake", "wake": ""}
+    add_event("device", t("log.sleep_sent", wake=wake or "?"), dev_id)
+    return {"ok": True, "result": "ok", "wake": wake}
 
 
 
@@ -5678,6 +5814,19 @@ def api_device_action(dev_id, action):
         # WS-321: drop the persisted host binding so a new central can become
         # the HID primary. The device ACKs on the same CFG channel.
         return jsonify(send(dev_id, "CMD:CLEARBOND"))
+    if action == "sleep":
+        # WS-707: unlike the other actions this one *waits* for the answer
+        # (SLEEP:ok / SLEEP:no_wake, max 2 s) so the UI can say what happened.
+        # A deck below 1.3.15 gets a 400 and never sees the command; that is the
+        # backstop behind the disabled button.
+        result = request_sleep(dev_id)
+        if result["result"] == "unsupported":
+            return jsonify({"ok": False, **result,
+                            **_err(t("error.sleep_fw_old"))}), 400
+        if result["result"] == "disconnected":
+            return jsonify({"ok": False, **result,
+                            **_err(t("ui.cmd_not_sent_offline"))})
+        return jsonify(result)
     return jsonify({"ok": False, "error": "unknown action"}), 404
 
 

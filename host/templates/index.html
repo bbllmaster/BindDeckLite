@@ -261,6 +261,13 @@
               <span data-i18n="ui.minutes_unit">分钟</span>
             </label>
             <p class="muted small" id="sleepWake" hidden></p>
+            <!-- WS-707：连上电脑蓝牙就不会自动休眠，所以给一个「现在睡一次」的入口，
+                 让「这几颗键到底能不能叫醒它」可以在 30 秒内验证。 -->
+            <p class="muted small" id="sleepConnNote" data-i18n="ui.sleep_conn_note">电脑蓝牙连着设备时不会自动休眠；要现在省电或验证唤醒键，用下面的按钮。</p>
+            <div class="btn-row">
+              <button class="btn secondary" id="btnSleepNow" data-i18n="ui.sleep_now">现在休眠…</button>
+            </div>
+            <p class="muted small" id="sleepBlocked" hidden></p>
             <p class="muted small" data-i18n="ui.sleep_hint">以上面的可唤醒输入为准：经典 ESP32 默认布局下只有第一个可唤醒的按键能单键唤醒，其余 RTC 按键要一起按住才会触发；ESP32-C3 的 GPIO0–5 每个按键都能单键唤醒。</p>
           </div>
           <div class="card">

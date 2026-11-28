@@ -291,6 +291,9 @@ function updatePendingUi() {
   state.dirty = !!items.length;
   // 顶栏徽标与 popover 都只渲染这一份结论（WS-584）。
   renderCfgStatus();
+  // WS-707：有未下发的引脚/布局修改时休眠按钮必须置灰（算出来的可唤醒输入
+  // 已经不是设备上跑的那一份）。
+  renderSleepNow();
 }
 
 /* ---------------- WS-561 重连自动对账 ----------------
@@ -952,6 +955,9 @@ async function pollStatus() {
     state.selectedConnected = nowConnected;
     // WS-512：连接状态变了，「从设备读取」的可用性跟着变。
     renderCfgStatus();
+    // WS-707：休眠按钮的第一条门控就是「已连接」，断开后必须立刻置灰，
+    // 不能沿用上一次的可用态。
+    renderSleepNow();
     // 连接状态变化时重绘卡片：断开后必须出现「已断开，非实时」。
     if (state.selected && wasConnected !== nowConnected) renderSysinfo();
     const connected = state.devices.filter((d) => d.connected).length;
@@ -2606,33 +2612,186 @@ function renderPinHint() {
  * 谁能唤醒由后端 wake_inputs() 决定（芯片 + 当前布局 + 当前引脚），JS 只负责
  * 把输入号排成「按键 1–9」这种区间文案。固件 < 1.3.9 不显示：那时的固件只有
  * 编码器按压一条 ext0 唤醒源，承诺不了这一行。
+ *
+ * WS-707：「现在休眠…」按钮与确认框读的是同一份 sleepWakeData()，所以按钮
+ * 的可用性与 `#sleepWake` 的承诺不会各说一套。
  */
 function renderSleepWake() {
   const el = $("#sleepWake");
-  if (!el) return;
+  const data = sleepWakeData();
+  if (el) {
+    if (!data) {
+      el.hidden = true;
+      el.textContent = "";
+    } else {
+      let text = t("ui.sleep_wake_line", { list: formatWakeList(data.wake) });
+      if (data.allLow.length) {
+        text += t("ui.list_separator")
+          + t("ui.sleep_wake_all_low", { list: formatWakeList(data.allLow) });
+      }
+      if (data.blocked.length) {
+        text += t("ui.list_separator")
+          + t("ui.sleep_wake_blocked", { list: formatWakeList(data.blocked) });
+      }
+      el.textContent = text;
+      el.hidden = false;
+    }
+  }
+  renderSleepNow();
+}
+
+/* ---------------- WS-707：「现在休眠…」 ---------------- */
+
+/** 手动休眠从固件 1.3.15 起支持（CMD:SLEEPNOW + SLEEP: 回包）。 */
+const SLEEP_MIN_VERSION = "1.3.15";
+
+/** 固件版本 >= min；读不到版本一律 false（不拿一台没读到的设备冒险）。 */
+function fwAtLeast(version, min) {
+  const have = fwVersionRank(version);
+  const want = fwVersionRank(min);
+  if (!have || !want) return false;
+  for (let i = 0; i < 4; i++) {
+    if (have[i] !== want[i]) return have[i] > want[i];
+  }
+  return true;
+}
+
+/**
+ * 版本 → [major, minor, patch, isFinal]，与 host/online_update.version_tuple
+ * 同一套规则（预发布低于同号正式版，`+` 之后的构建元数据不参与比较）。
+ *
+ * 数字段复用生产解析器 OtaCompat.parseVersionTriplet —— 不在这里再写一份
+ * 「怎么从 `v1.3.15-rc1` 里抠数字」；只补它不管的「是不是正式版」这一位，
+ * 否则 `1.3.15-dev` 会在前端被当成 1.3.15（后端判不支持，按钮却亮着）。
+ */
+function fwVersionRank(version) {
+  const nums = window.OtaCompat.parseVersionTriplet(version);
+  if (!nums) return null;
+  const text = String(version == null ? "" : version).trim().replace(/^[vV]/, "");
+  const core = text.split("+")[0];
+  return [nums[0], nums[1], nums[2], core.indexOf("-") >= 0 ? 0 : 1];
+}
+
+/**
+ * 休眠卡那份「可唤醒输入」数据：唯一来源，`#sleepWake`、按钮门控与确认框
+ * 共用。返回 null 表示还承诺不了（没有存档 / 没有探测结果 / 旧固件 < 1.3.9）。
+ */
+function sleepWakeData() {
   const info = state.wakeInputs;
-  if (!state.cfg || !info || !state.wakeSupported) {
-    el.hidden = true;
-    el.textContent = "";
+  if (!state.cfg || !info || !state.wakeSupported) return null;
+  const noWake = info.no_wake || [];
+  return {
+    wake: (info.wake || []).slice(),
+    // ext1-all-low：经典 ESP32 上「一起按住」才能唤醒的那一档。
+    allLow: noWake.filter((x) => x && x.reason === "ext1-all-low").map((x) => x.index),
+    blocked: noWake.filter((x) => x && x.reason !== "ext1-all-low").map((x) => x.index),
+  };
+}
+
+/**
+ * 「现在休眠…」能不能点；不能点时返回 i18n key 作原因。
+ *
+ * 顺序即优先级：先说「连不上」，再说「固件不够新」，然后「不知道该唤醒哪些
+ * 键」（未信任存档 / 有未下发改动），最后才是「一颗可唤醒的键都没有」。
+ * 前一条不成立时后一条的提示只会误导。
+ */
+function sleepNowGate() {
+  if (!state.selected || !state.cfg) {
+    return { ok: false, reason: "ui.sleep_gate_offline" };
+  }
+  if (!state.selectedConnected) return { ok: false, reason: "ui.sleep_gate_offline" };
+  if (otaBusy()) return { ok: false, reason: "ui.locked_ota" };
+  const version = ((state.cfg.fw || {}).version) || "";
+  if (!fwAtLeast(version, SLEEP_MIN_VERSION)) {
+    return { ok: false, reason: "ui.sleep_gate_version" };
+  }
+  // 本机没有这台设备的存档时，引脚只是默认值：算出来的「可唤醒输入」不是
+  // 设备上真正跑的那一份，拿它去确认框等于骗人。
+  if (cfgStatusView().state === window.CfgStatus.STATES.UNTRUSTED) {
+    return { ok: false, reason: "ui.sleep_gate_untrusted" };
+  }
+  if (collectPending().length) {
+    return { ok: false, reason: "ui.sleep_gate_pending" };
+  }
+  const data = sleepWakeData();
+  if (!data || !data.wake.length) {
+    return { ok: false, reason: "ui.sleep_gate_no_wake" };
+  }
+  return { ok: true, reason: "" };
+}
+
+/** 重绘按钮与置灰原因。OTA / 连接 / 存档 / 待下发任何一项变了都要调一次。 */
+function renderSleepNow() {
+  const btn = $("#btnSleepNow");
+  if (!btn) return;
+  const gate = sleepNowGate();
+  btn.disabled = !gate.ok;
+  btn.title = gate.ok ? "" : t(gate.reason);
+  const note = $("#sleepBlocked");
+  if (note) {
+    note.hidden = gate.ok;
+    note.textContent = gate.ok ? "" : t(gate.reason);
+  }
+}
+
+/**
+ * 确认框正文：与 `#sleepWake` 同一份数据、同一个 formatWakeList()，所以两处
+ * 的输入名单逐字一致。不做「按一下就叫醒并发键」的承诺——唤醒那一次按键会
+ * 被复位与启动吃掉。
+ */
+function sleepConfirmText() {
+  const data = sleepWakeData() || { wake: [], allLow: [], blocked: [] };
+  let text = t("ui.sleep_confirm", { list: formatWakeList(data.wake) });
+  if (data.allLow.length) {
+    text += t("ui.sleep_confirm_all_low", { list: formatWakeList(data.allLow) });
+  }
+  // 12 键布局下的第 10–12 键（以及任何非 RTC 键）按了也不会醒。确认框必须
+  // 点名，不能只写「只有 1–4 能叫醒」让人去猜——猜错就只能拔插 USB。与
+  // `#sleepWake` 共用同一份 data.blocked 与同一个 formatWakeList()。
+  if (data.blocked.length) {
+    text += t("ui.sleep_confirm_blocked", { list: formatWakeList(data.blocked) });
+  }
+  return text;
+}
+
+/**
+ * 点「现在休眠…」：确认 → POST /api/device/<id>/sleep → 按三种结果提示。
+ *
+ * timeout 不是错误：设备先回 SLEEP:ok 再睡，250 ms 的回包窗口里丢一条消息
+ * 很正常，真正的判据是「BLE 是否断开」与「唤醒后上次复位=8」。
+ */
+async function requestSleepNow() {
+  if (!state.selected) return;
+  const gate = sleepNowGate();
+  if (!gate.ok) {
+    toast(t(gate.reason), "bad");
     return;
   }
-  const blocked = (info.no_wake || [])
-    .filter((x) => x && x.reason !== "ext1-all-low")
-    .map((x) => x.index);
-  const allLow = (info.no_wake || [])
-    .filter((x) => x && x.reason === "ext1-all-low")
-    .map((x) => x.index);
-  let text = t("ui.sleep_wake_line", { list: formatWakeList(info.wake) });
-  if (allLow.length) {
-    text += t("ui.list_separator")
-      + t("ui.sleep_wake_all_low", { list: formatWakeList(allLow) });
+  if (!window.confirm(sleepConfirmText())) return;
+  const devId = state.selected;
+  const wakeText = formatWakeList((sleepWakeData() || { wake: [] }).wake);
+  const btn = $("#btnSleepNow");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api(`/api/device/${encodeURIComponent(devId)}/sleep`, { method: "POST" });
+    if (state.selected !== devId) return;
+    if (r.result === "ok") {
+      toast(t("ui.sleep_ok", { list: wakeText }), "ok");
+    } else if (r.result === "no_wake") {
+      toast(t("ui.sleep_no_wake"));
+    } else if (r.result === "timeout") {
+      toast(t("ui.sleep_timeout"));
+    } else {
+      // 后端还会返回 disconnected（HTTP 200 + ok:false，api() 不抛错，catch
+      // 也进不来）。没有这一支，用户点完确认框界面一点反应都没有。
+      toast(t("ui.cmd_not_sent_offline"), "bad");
+    }
+  } catch (e) {
+    toast(e.message || String(e), "bad");
+  } finally {
+    // 结果回来时连接、版本或存档可能已经变了，按当前事实重算一次。
+    renderSleepNow();
   }
-  if (blocked.length) {
-    text += t("ui.list_separator")
-      + t("ui.sleep_wake_blocked", { list: formatWakeList(blocked) });
-  }
-  el.textContent = text;
-  el.hidden = false;
 }
 
 /** [0,1,2,3,5,9] -> 「按键 1–4、6；第 10 键」的区间文案（输入号为 0 基）。 */
@@ -4518,6 +4677,9 @@ async function init() {
     t("ui.reboot_toast"),
     t("ui.reboot_confirm"),
   );
+  // WS-707：手动休眠。确认框与按钮门控都读休眠卡那份可唤醒数据，
+  // 所以「只有这些键能叫醒它」的承诺与 #sleepWake 逐字一致。
+  $("#btnSleepNow").onclick = () => requestSleepNow();
   // clear the persisted host binding so a new central can take over.
   $("#btnClearBond").onclick = async () => {
     if (!state.selected) return;
@@ -4898,7 +5060,7 @@ function otaBusy() {
 function applyOtaLock() {
   const busy = otaBusy();
   ["btnApply", "btnPing", "btnRefresh", "btnPortal", "btnReboot", "btnClearBond",
-   "btnSysRefresh"]
+   "btnSysRefresh", "btnSleepNow"]
     .forEach((id) => {
       const el = $("#" + id);
       if (el) el.disabled = busy;
@@ -4909,6 +5071,10 @@ function applyOtaLock() {
   });
   // WS-512：提示条的「从设备读取」自己判断连接/OTA，这里只让它重算一次状态。
   renderCfgStatus();
+  // 上面按 busy 一刀切地写 disabled 会盖掉休眠按钮自己的门控：OTA 一结束就会
+  // 点亮一个门控不过的按钮。按当前事实重算一次，OTA 期间也一样置灰（门控里
+  // 也判 otaBusy()）。
+  renderSleepNow();
 }
 
 async function pollOta() {

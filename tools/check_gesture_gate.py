@@ -20,7 +20,9 @@ source (``src/main.cpp``) and asserts the structure that makes that true:
 4. the read-only probe ``CFG:GESTURE`` is matched *before* the ``CFG:GESTURE:``
    prefix branch and answers ``GESTURE:<0|1>``;
 5. ``CMD:GET_CFG`` appends ``CFG_GESTURE:<0|1>`` after ``CFG_MEDIA:1`` as the
-   very last line (protocol rule: new lines only ever go at the end).
+   very last line (protocol rule: new lines only ever go at the end);
+6. ``FW_VERSION`` is at least ``1.3.14`` - the release this feature shipped in -
+   so a later bump keeps the tree valid instead of failing on an exact match.
 
 It fails on the pre-WS-672 tree (no such symbols) and again if a later change
 drops the gate, moves the key report inside it, or widens the accepted values.
@@ -30,9 +32,13 @@ drops the gate, moves the key report inside it, or widens the accepted values.
 
 from __future__ import annotations
 
+import re
 import sys
 
 from check_ota_write_verify import DEFAULT_SOURCE, _match_brace, strip_comments
+
+# ``#define FW_VERSION "1.3.15"`` -> ("1", "3", "15"); compared as a triplet.
+FW_VERSION_RE = re.compile(r'#define\s+FW_VERSION\s+"(\d+)\.(\d+)\.(\d+)"')
 
 
 def _require(failures: list[str], cond: bool, where: str, msg: str) -> None:
@@ -192,9 +198,14 @@ def check_source(raw: str) -> list[str]:
         _require(failures, tail.count("sendToHost(") == 1, "readback",
                  "CFG_GESTURE must be the very last line CMD:GET_CFG sends")
 
-    # 5. version bump tied to the feature.
-    _require(failures, '#define FW_VERSION "1.3.14"' in src, "version",
-             "FW_VERSION must be 1.3.14 for this feature")
+    # 5. version bump tied to the feature: the tree must be 1.3.14 or newer, so
+    # the guard still fails on the pre-WS-672 tree while later releases (e.g.
+    # 1.3.15) are not rejected for merely bumping the version again.
+    version_match = FW_VERSION_RE.search(src)
+    version = (tuple(int(part) for part in version_match.groups())
+               if version_match else None)
+    _require(failures, version is not None and version >= (1, 3, 14), "version",
+             "FW_VERSION must be at least 1.3.14 (WS-672 shipped in it)")
 
     return failures
 
