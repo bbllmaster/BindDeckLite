@@ -968,3 +968,51 @@ test("WS-718：首屏渲染的 title 属性就是脱敏后的全文（不靠 ref
     "首屏按钮属性要带脱敏后的 title");
   assert.doesNotMatch(html, /user:pw|session=/, "首屏 HTML 也不能泄露 userinfo 与查询串");
 });
+
+/* ---------------- 用例：WS-719 无 scheme 的 host:port 不能被当成 scheme ----------------
+ * WS-718 的「非 // 的 scheme 一律退回类型」写宽了：`example.com:8080` 里的
+ * `example.com:` 也命中该正则，整条目标被吃掉（与父任务验收「网址带端口：
+ * 显示 example.com:8080」相违，`localhost:3000` 这类内网地址是真实用法）。
+ * 现在冒号后是纯数字端口时按 host[:port] 解析；`mailto:` / 畸形 userinfo 仍退回类型。
+ */
+
+test("WS-719：无 scheme 带端口的网址照常显示主机与端口", async () => {
+  const { text, title } = await summarize({ type: "url", value: "example.com:8080" });
+  assert.equal(text, "打开网址 · example.com:8080");
+  assert.equal(title, "打开网址 · example.com:8080");
+});
+
+test("WS-719：无 scheme 带端口与路径的网址照常显示主机、端口与路径", async () => {
+  const { text, title } = await summarize({ type: "url", value: "example.com:8080/a/b" });
+  assert.equal(text, "打开网址 · example.com:8080/a/b");
+  assert.equal(title, "打开网址 · example.com:8080/a/b");
+});
+
+test("WS-719：localhost:port 这类本地地址不能丢目标", async () => {
+  const { text, title } = await summarize({ type: "url", value: "localhost:3000" });
+  assert.equal(text, "打开网址 · localhost:3000");
+  assert.equal(title, "打开网址 · localhost:3000");
+});
+
+test("WS-719：带端口的网址仍去掉查询串", async () => {
+  const { text } = await summarize({ type: "url", value: "example.com:8080/a?token=1" });
+  assert.equal(text, "打开网址 · example.com:8080/a");
+  assert.doesNotMatch(text, /token=1/);
+});
+
+test("WS-719：协议相对网址 //example.com/x 照常显示主机与路径", async () => {
+  const { text, title } = await summarize({ type: "url", value: "//example.com/x" });
+  assert.equal(text, "打开网址 · example.com/x");
+  assert.equal(title, "打开网址 · example.com/x");
+});
+
+test("WS-719：宏首步是脱敏后为空的 url: 时不出现悬空冒号", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "url:https://",
+    macro: [{ type: "url", value: "https://" }],
+  });
+  assert.equal(text, "宏 · 1 步 · url");
+  assert.equal(title, "宏 · 1 步 · url");
+  assert.doesNotMatch(text, /url:$/, "空值不能留下悬空的冒号");
+});

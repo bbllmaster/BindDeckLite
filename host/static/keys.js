@@ -60,6 +60,9 @@ function keyOptions(selected) {
 // 摘要分隔符：中英文都是「·」，两侧各一个空格（英文 locale 同样适用）。
 const ACTION_SUMMARY_SEP = " · ";
 
+// 宏步骤之间的连接符：与 ActionsIOPreview.actionDisplay() 的宏分支保持一致。
+const ACTION_MACRO_STEP_JOIN = " -> ";
+
 /** 取自 archive / 用户输入的值，统一成去空白的字符串（null / 数字都不抛错）。 */
 function actionValueText(value) {
   return value === undefined || value === null ? "" : String(value).trim();
@@ -133,9 +136,17 @@ function actionUrlParts(value) {
   const schemeMatch = /^([a-z][a-z0-9+.-]*:)\/\//i.exec(raw);
   // 非 `//` 的 scheme（`mailto:` / `tel:` / `javascript:` …）后面没有 authority，
   // 硬按 `user@host` 拆会把收件人当 userinfo 丢掉，直接退回「只显示类型」。
-  if (!schemeMatch && /^[a-z][a-z0-9+.-]*:/i.test(raw)) return { short: "", full: "" };
+  // WS-719：判断 scheme 时排除 `host:port`。`example.com:8080` / `localhost:3000`
+  // 的冒号前那段也长得像 scheme，一刀切会把无 scheme 的地址整条吃掉（回归）。
+  // 冒号后紧跟纯数字端口（端口后是结尾或 `/?#`）时按 host:port 处理。
+  if (!schemeMatch && /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(raw)) {
+    return { short: "", full: "" };
+  }
+  // 协议相对网址（`//example.com/x`）：没有 scheme，但 `//` 之后就是 authority。
+  const protocolRelative = !schemeMatch && raw.startsWith("//");
   const scheme = schemeMatch ? schemeMatch[1] : "";
   let rest = schemeMatch ? raw.slice(schemeMatch[0].length) : raw;
+  if (protocolRelative) rest = raw.slice(2);
   const hashAt = rest.indexOf("#");
   if (hashAt >= 0) rest = rest.slice(0, hashAt);
   const queryAt = rest.indexOf("?");
@@ -151,6 +162,20 @@ function actionUrlParts(value) {
   const pathTrimmed = path.replace(/\/+$/, "");
   const short = authority + pathTrimmed;
   return { short, full: scheme ? scheme + "//" + short : short };
+}
+
+/**
+ * 单条宏步骤的展示文本：格式仍由 ActionsIOPreview.macroStepDisplay() 决定，
+ * 这里只补一个空值兜底 —— 抽屉里新加的 `url:` 步骤默认值是 `https://`，脱敏后
+ * 变成空串，共享函数会给成悬空的 `url:`（「宏 · 1 步 · url:」）。空值时只留类型名。
+ * （不改共享函数：备份导入预览要保留「会执行的命令完整可见」的语义。）
+ */
+function actionMacroStepText(preview, step) {
+  const text = String(preview.macroStepDisplay(step) || "");
+  const s = step && typeof step === "object" ? step : {};
+  const stepType = String(s.type || "");
+  if (stepType && !actionValueText(s.value) && text === stepType + ":") return stepType;
+  return text;
 }
 
 /** 短目标与完整目标（title 用）一起算，保证两者同源、不会一处英文一处中文。 */
@@ -190,8 +215,10 @@ function actionTargetParts(action) {
       return { ...step, value: actionUrlParts(step.value).short };
     });
     return {
-      short: String(preview.macroStepDisplay(safe[0]) || ""),
-      full: String(preview.actionDisplay({ ...a, macro: safe }) || ""),
+      short: actionMacroStepText(preview, safe[0]),
+      // 宏步骤之间用 ` -> ` 拼接（与 ActionsIOPreview.actionDisplay() 的宏分支一致）；
+      // 逐条仍由 macroStepDisplay() 出文本，只有「脱敏后为空」的步骤走空值兜底。
+      full: safe.map((step) => actionMacroStepText(preview, step)).join(ACTION_MACRO_STEP_JOIN),
     };
   }
   return { short: "", full: "" };
