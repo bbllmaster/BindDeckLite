@@ -171,6 +171,9 @@ async function loadApp() {
   run("log_export.js");
   run("reconnect_sync.js");
   run("cfg_status.js");
+  // WS-714：按键行摘要复用它的 macroStepDisplay / actionDisplay（脱敏规则
+  // 只有一份）。生产 index.html 也在 keys.js 之前加载这个文件。
+  run("actions_io_preview.js");
   run("keys.js");
 
   // 弹窗默认收起，否则 bindKeyDrawer 的 Esc 会以为有模态弹窗打开而提前返回。
@@ -724,4 +727,292 @@ test("WS-665：判成不支持后有「重新检测」，超时不提前打开�
   assert.equal(cfg.media_supported, false,
     "未定论的重探必须保留原 false 结论，不能暂时放开媒体键");
   assert.match(registry["#keyDrawerBody"][0].innerHTML, /当前固件不支持媒体键/);
+});
+
+/* ---------------- 用例：WS-714 按键行摘要带动作目标 ----------------
+ * 生产入口：app.js 的 renderKeys() → keys.js 的 refreshKeyCard()。这里读的是
+ * 真实渲染出来的 .kc-act 文本与 .kc-main 的 title，不是另写一份摘要逻辑。
+ */
+
+/** 用一行配置跑一次生产渲染，返回该行的行内摘要与悬停全文。 */
+async function summarize(action) {
+  const ctx = await loadApp();
+  const cfg = makeCfg(10);
+  cfg.keys[0].action = action;
+  ctx.host.state.cfg = cfg;
+  ctx.host.renderKeys();
+  const card = ctx.grid.children[0];
+  return {
+    text: card.querySelector(".kc-act").textContent,
+    title: card.querySelector(".kc-main").title,
+    ctx,
+  };
+}
+
+test("WS-714：执行命令只显示首词，后面的参数用 … 省略；title 是完整命令行", async () => {
+  const { text, title } = await summarize({ type: "command", value: "git pull --rebase" });
+  assert.equal(text, "执行命令 · git …");
+  assert.equal(title, "执行命令 · git pull --rebase", "悬停要能看到完整命令行");
+});
+
+test("WS-714：执行命令单个 token 不加省略号", async () => {
+  const { text, title } = await summarize({ type: "command", value: "shutdown" });
+  assert.equal(text, "执行命令 · shutdown");
+  assert.equal(title, "执行命令 · shutdown");
+});
+
+test("WS-714：启动程序只显示文件名，带空格的引号路径不能被截成 C:\\Program", async () => {
+  const { text, title } = await summarize({
+    type: "launch",
+    value: '"C:\\Program Files\\VideoLan\\VLC\\vlc.exe" --fullscreen',
+  });
+  assert.equal(text, "启动程序 · vlc.exe");
+  assert.doesNotMatch(text, /Program Files/, "行内不显示目录");
+  assert.match(title, /C:\\Program Files\\VideoLan\\VLC\\vlc\.exe/, "title 含完整路径");
+  assert.match(title, /^启动程序 · /, "title 与行内同源，同一套类型文案");
+});
+
+test("WS-714：命令首词是带空格的引号路径时取 basename", async () => {
+  const { text, title } = await summarize({
+    type: "command",
+    value: '"C:\\Program Files\\Git\\bin\\bash.exe" -c "npm run build"',
+  });
+  assert.equal(text, "执行命令 · bash.exe …");
+  assert.match(title, /^执行命令 · "C:\\Program Files\\Git\\bin\\bash\.exe" -c /);
+});
+
+test("WS-714：网址去掉 userinfo 与查询串，行内与 title 都不泄露", async () => {
+  const { text, title } = await summarize({
+    type: "url",
+    value: "https://user:pw@example.com/a/b?token=1",
+  });
+  assert.equal(text, "打开网址 · example.com/a/b");
+  assert.equal(title, "打开网址 · https://example.com/a/b", "title 保留完整路径但不带查询串");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pw/, "账号口令不能出现在行内或 title");
+    assert.doesNotMatch(s, /token=1/, "查询串不能出现在行内或 title");
+  }
+});
+
+test("WS-714：网址无 scheme 照常显示主机与路径", async () => {
+  const { text, title } = await summarize({ type: "url", value: "github.com/bbllmaster" });
+  assert.equal(text, "打开网址 · github.com/bbllmaster");
+  assert.equal(title, "打开网址 · github.com/bbllmaster");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /undefined|null|·\s*$/, "解析失败不能留下空白或 undefined");
+  }
+});
+
+test("WS-714：网址保留端口，末尾斜杠不显示", async () => {
+  const { text } = await summarize({ type: "url", value: "https://Example.com:8080/" });
+  assert.equal(text, "打开网址 · Example.com:8080");
+});
+
+test("WS-714：宏显示步数与首步，text: 正文只给长度且不进 title", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "key:ctrl+alt+t\ntext:hunter2\nwait:200",
+    macro: [
+      { type: "key", value: "ctrl+alt+t" },
+      { type: "text", value: "hunter2" },
+      { type: "delay", value: 200 },
+    ],
+  });
+  assert.equal(text, "宏 · 3 步 · key:ctrl+alt+t");
+  assert.match(title, /^宏 · 3 步 · key:ctrl\+alt\+t -> text\(7 chars\) -> delay:200$/);
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /hunter2/, "宏正文不能出现在行内或 title");
+  }
+});
+
+test("WS-714：宏首步是 text: 时也不带正文", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "text:hunter2",
+    macro: [{ type: "text", value: "hunter2" }],
+  });
+  assert.equal(text, "宏 · 1 步 · text(7 chars)");
+  assert.doesNotMatch(title, /hunter2/);
+});
+
+test("WS-714：值为空只显示类型，不出现孤零零的 ·", async () => {
+  const cases = [
+    [{ type: "launch", value: "" }, "启动程序"],
+    [{ type: "url", value: "   " }, "打开网址"],
+    [{ type: "command", value: "" }, "执行命令"],
+    [{ type: "macro", value: "", macro: [] }, "宏 · 0 步"],
+    [{ type: "macro", value: "key:Tab", macro: "oops" }, "宏 · 0 步"],
+    [{ type: "none", value: "", macro: [] }, "仅 HID"],
+    [{ type: "media", value: "" }, "媒体键"],
+  ];
+  for (const [action, want] of cases) {
+    const { text, title } = await summarize(action);
+    assert.equal(text, want, "空目标时只显示类型：" + JSON.stringify(action));
+    assert.equal(title, want, "title 同样不留孤零零的 ·");
+    assert.doesNotMatch(text, /·\s*$/, "行内不能以分隔符结尾");
+  }
+});
+
+test("WS-714：action 为 null / 缺字段时不抛错、不显示 undefined", async () => {
+  for (const action of [null, {}, { type: "url" }]) {
+    const { text, title } = await summarize(action);
+    assert.ok(text && !/undefined|null/.test(text), "摘要不能为空或 undefined：" + JSON.stringify(action));
+    assert.equal(title, text);
+  }
+});
+
+test("WS-714：英文界面用英文类型词，分隔符不变", async () => {
+  const ctx = await loadApp();
+  const cfg = makeCfg(10);
+  cfg.keys[0].action = { type: "launch", value: "C:\\tools\\vlc.exe" };
+  cfg.keys[1].action = { type: "command", value: "git pull --rebase" };
+  ctx.host.state.cfg = cfg;
+  ctx.host.renderKeys();
+
+  const en = JSON.parse(readFileSync(new URL("../locales/en-US.json", STATIC_DIR), "utf8"));
+  ctx.sandbox.i18n.setMessages(en, "en-US");
+  ctx.host.renderKeys();
+
+  assert.equal(ctx.grid.children[0].querySelector(".kc-act").textContent, "Launch · vlc.exe");
+  assert.equal(ctx.grid.children[0].querySelector(".kc-main").title, "Launch · C:\\tools\\vlc.exe");
+  assert.equal(ctx.grid.children[1].querySelector(".kc-act").textContent, "Run command · git …");
+});
+
+/* ---------------- 用例：WS-718 宏 url:/browser: 步骤脱敏 + 畸形网址 ----------------
+ * WS-716 评审打回的两类泄露：宏里的 url:/browser: 步骤原样透传整段网址；
+ * 网址口令里带 / 或 ? 时 authority 被切早、userinfo 漏出来。
+ * 仍走生产入口 renderKeys() → refreshKeyCard()，断言行内与 title 两处。
+ */
+
+test("WS-718：宏首步是 url: 时只显示 host/path，查询串不进行内与 title", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "url:https://hooks.example.com/notify?token=SECRET123",
+    macro: [{ type: "url", value: "https://hooks.example.com/notify?token=SECRET123" }],
+  });
+  assert.equal(text, "宏 · 1 步 · url:hooks.example.com/notify");
+  assert.equal(title, "宏 · 1 步 · url:hooks.example.com/notify");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /SECRET123|token=/, "查询串不能出现在行内或 title");
+  }
+});
+
+test("WS-718：宏首步是 browser: 时去掉 userinfo 与查询串", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "browser:https://user:pw@intranet.example.com/admin?session=x",
+    macro: [{ type: "browser", value: "https://user:pw@intranet.example.com/admin?session=x" }],
+  });
+  assert.equal(text, "宏 · 1 步 · browser:intranet.example.com/admin");
+  assert.equal(title, "宏 · 1 步 · browser:intranet.example.com/admin");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pw|session=/, "账号口令与查询串不能出现在行内或 title");
+  }
+});
+
+test("WS-718：宏里 url: 不是首步时 title 也只拼脱敏后的值", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "key:ctrl+l\nurl:https://user:pw@example.com/a?token=1",
+    macro: [
+      { type: "key", value: "ctrl+l" },
+      { type: "url", value: "https://user:pw@example.com/a?token=1" },
+    ],
+  });
+  assert.equal(text, "宏 · 2 步 · key:ctrl+l");
+  assert.equal(title, "宏 · 2 步 · key:ctrl+l -> url:example.com/a");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pw|token=/, "title 里的后续步骤同样不能泄露");
+  }
+});
+
+test("WS-718：口令带 / 的畸形网址退回只显示类型，不露出半截口令", async () => {
+  const { text, title } = await summarize({ type: "url", value: "https://u:p/ss@example.com/a" });
+  assert.equal(text, "打开网址", "解析不出合法主机时只显示类型");
+  assert.equal(title, "打开网址");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /u:p|ss@|example\.com/, "畸形网址不能露出半截 userinfo");
+  }
+});
+
+test("WS-718：口令带 ? 的畸形网址退回只显示类型", async () => {
+  const { text, title } = await summarize({ type: "url", value: "https://user:pa?ss@example.com/a" });
+  assert.equal(text, "打开网址");
+  assert.equal(title, "打开网址");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pa/, "半截口令不能出现在行内或 title");
+  }
+});
+
+test("WS-718：非 // 的 scheme（mailto:）不把收件人当成 userinfo", async () => {
+  const { text, title } = await summarize({ type: "url", value: "mailto:someone@example.com" });
+  assert.equal(text, "打开网址", "没有 authority 的 scheme 退回类型，不显示被截断的地址");
+  assert.equal(title, "打开网址");
+  assert.doesNotMatch(text, /example\.com/);
+});
+
+test("WS-718：首屏渲染的 title 属性就是脱敏后的全文（不靠 refreshKeyCard 补）", async () => {
+  const ctx = await loadApp();
+  const cfg = makeCfg(10);
+  cfg.keys[0].action = {
+    type: "macro",
+    value: "browser:https://user:pw@intranet.example.com/admin?session=x",
+    macro: [{ type: "browser", value: "https://user:pw@intranet.example.com/admin?session=x" }],
+  };
+  ctx.host.state.cfg = cfg;
+  ctx.host.renderKeys();
+
+  // harness 的 innerHTML 是桩，不会解析成 DOM：首屏 title 只能从模板串上断言。
+  const html = ctx.grid.children[0].innerHTML;
+  assert.match(html, /title="宏 · 1 步 · browser:intranet\.example\.com\/admin"/,
+    "首屏按钮属性要带脱敏后的 title");
+  assert.doesNotMatch(html, /user:pw|session=/, "首屏 HTML 也不能泄露 userinfo 与查询串");
+});
+
+/* ---------------- 用例：WS-719 无 scheme 的 host:port 不能被当成 scheme ----------------
+ * WS-718 的「非 // 的 scheme 一律退回类型」写宽了：`example.com:8080` 里的
+ * `example.com:` 也命中该正则，整条目标被吃掉（与父任务验收「网址带端口：
+ * 显示 example.com:8080」相违，`localhost:3000` 这类内网地址是真实用法）。
+ * 现在冒号后是纯数字端口时按 host[:port] 解析；`mailto:` / 畸形 userinfo 仍退回类型。
+ */
+
+test("WS-719：无 scheme 带端口的网址照常显示主机与端口", async () => {
+  const { text, title } = await summarize({ type: "url", value: "example.com:8080" });
+  assert.equal(text, "打开网址 · example.com:8080");
+  assert.equal(title, "打开网址 · example.com:8080");
+});
+
+test("WS-719：无 scheme 带端口与路径的网址照常显示主机、端口与路径", async () => {
+  const { text, title } = await summarize({ type: "url", value: "example.com:8080/a/b" });
+  assert.equal(text, "打开网址 · example.com:8080/a/b");
+  assert.equal(title, "打开网址 · example.com:8080/a/b");
+});
+
+test("WS-719：localhost:port 这类本地地址不能丢目标", async () => {
+  const { text, title } = await summarize({ type: "url", value: "localhost:3000" });
+  assert.equal(text, "打开网址 · localhost:3000");
+  assert.equal(title, "打开网址 · localhost:3000");
+});
+
+test("WS-719：带端口的网址仍去掉查询串", async () => {
+  const { text } = await summarize({ type: "url", value: "example.com:8080/a?token=1" });
+  assert.equal(text, "打开网址 · example.com:8080/a");
+  assert.doesNotMatch(text, /token=1/);
+});
+
+test("WS-719：协议相对网址 //example.com/x 照常显示主机与路径", async () => {
+  const { text, title } = await summarize({ type: "url", value: "//example.com/x" });
+  assert.equal(text, "打开网址 · example.com/x");
+  assert.equal(title, "打开网址 · example.com/x");
+});
+
+test("WS-719：宏首步是脱敏后为空的 url: 时不出现悬空冒号", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "url:https://",
+    macro: [{ type: "url", value: "https://" }],
+  });
+  assert.equal(text, "宏 · 1 步 · url");
+  assert.equal(title, "宏 · 1 步 · url");
+  assert.doesNotMatch(text, /url:$/, "空值不能留下悬空的冒号");
 });

@@ -1279,8 +1279,10 @@ function renderKeys() {
     // 整行是一个按钮 —— 编辑入口不再是一颗常驻的「编辑」按钮。
     // 「测试」降为行尾 icon（CSS 默认透明，hover / 键盘 focus 显形），
     // 类名仍是 .test：setCardRunning / 停止态与既有回归用例都按它定位。
+    // WS-714：title 从首次渲染就写好，refreshKeyCard 之后只在编辑时改写，
+    // 不会出现「刷新前一行摘要没有悬停全文」的空窗。
     card.innerHTML = `
-      <button type="button" class="kc-main edit">
+      <button type="button" class="kc-main edit" title="${escapeHtml(keyActionTitle(item.action))}">
         <span class="kc-num">${i === 9 && !is12Key() ? "⏻" : i + 1}</span>
         <span class="kc-title">${inputTitle(i)}</span>
         <kbd class="kc-hid"></kbd>

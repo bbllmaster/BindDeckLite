@@ -47,7 +47,185 @@ function keyOptions(selected) {
   return html;
 }
 
-function keyActionSummary(action) {
+/* ---------------- 摘要：类型 · 目标（WS-714 / WS-715） ----------------
+ * 只显示类型时，三个「执行命令」在行内长得一模一样，核对 10 个输入必须逐个
+ * 点开抽屉。这里补一个短目标（程序名 / 域名 / 命令首词 / 宏首步），完整值写进
+ * .kc-main 的 title。
+ *
+ * 脱敏是硬约束：网址的 user:pass@ 与查询串、宏 text:/paste: 的正文，
+ * 行内与 title 都不能出现。宏步骤格式直接复用 ActionsIOPreview
+ * （actions_io_preview.js 在本文件之前加载），不另写一套，免得脱敏规则分叉。
+ */
+
+// 摘要分隔符：中英文都是「·」，两侧各一个空格（英文 locale 同样适用）。
+const ACTION_SUMMARY_SEP = " · ";
+
+// 宏步骤之间的连接符：与 ActionsIOPreview.actionDisplay() 的宏分支保持一致。
+const ACTION_MACRO_STEP_JOIN = " -> ";
+
+/** 取自 archive / 用户输入的值，统一成去空白的字符串（null / 数字都不抛错）。 */
+function actionValueText(value) {
+  return value === undefined || value === null ? "" : String(value).trim();
+}
+
+/**
+ * 命令 / 路径的第一个 token。
+ * 先看开头是不是引号：`"C:\Program Files\...\vlc.exe" --fullscreen` 整段带空格
+ * 的路径要原样取出，不能截成 `C:\Program`。引号不配对时退回按第一个空格切分。
+ */
+function actionFirstToken(value) {
+  const s = actionValueText(value);
+  if (!s) return "";
+  const quote = s.charAt(0);
+  if (quote === '"' || quote === "'") {
+    const end = s.indexOf(quote, 1);
+    if (end > 1) return s.slice(1, end);
+    const cut = s.indexOf(" ");
+    return (cut < 0 ? s : s.slice(0, cut)).replace(/^["']+|["']+$/g, "");
+  }
+  const m = /^\S+/.exec(s);
+  return m ? m[0] : "";
+}
+
+/** 第一个 token 之后还有没有参数（引号规则与 actionFirstToken 一致）。 */
+function actionHasMoreTokens(value) {
+  const s = actionValueText(value);
+  if (!s) return false;
+  const quote = s.charAt(0);
+  if (quote === '"' || quote === "'") {
+    const end = s.indexOf(quote, 1);
+    if (end > 1) return s.slice(end + 1).trim() !== "";
+    const cut = s.indexOf(" ");
+    return cut >= 0 && s.slice(cut).trim() !== "";
+  }
+  const m = /^\S+/.exec(s);
+  return m ? s.slice(m[0].length).trim() !== "" : false;
+}
+
+/** 可执行文件名：去掉目录部分（`C:\...\vlc.exe` → `vlc.exe`）。 */
+function actionBasename(token) {
+  const s = actionValueText(token).replace(/[\\/]+$/, "");
+  if (!s) return "";
+  const parts = s.split(/[\\/]/);
+  return parts[parts.length - 1] || s;
+}
+
+// host[:port]，或 [IPv6][:port]。host 里不允许出现 `@` `:` `/` `?` `#` 与空白：
+// 出现这些字符说明网址是畸形的（例如口令里带 `/` 或 `?`，authority 被切早），
+// 此时宁可只显示类型，也不能把半截 userinfo 当成主机显示出来。
+const URL_AUTHORITY_RE = /^(?:\[[0-9a-fA-F:.]+\]|[^\s:/@?#]+)(?::\d+)?$/;
+
+/**
+ * 网址的展示片段。
+ *
+ * 有 scheme 的交给 URL 解析会更省心，但 URL 会把 IDN 主机转成 punycode，
+ * 与「显示用户输入的主机、不做 punycode」相违；这里统一手工拆：
+ *   - 去掉 `#fragment` 与 `?query`；
+ *   - 只取 host[:port] 之后的路径拼回去；
+ *   - authority 里最后一个 `@` 之前是 userinfo，整段丢掉（绝不泄露口令）。
+ * 解析不出主机（例如只剩 `https://`）时返回空串，由调用方退回「只显示类型」。
+ *
+ * WS-718：只剥「最后一个 @」不够。口令里带 `/` 或 `?` 时 authority 在字符
+ * 出现处就被切开了（`https://u:p/ss@example.com/a` → authority=`u:p`），
+ * 剥完 @ 仍然是半截口令。所以剥完之后再按 URL_AUTHORITY_RE 校验一遍：
+ * 仍含 `@`、或含 `:` 但后面不是纯数字端口，就整段作废。
+ */
+function actionUrlParts(value) {
+  const raw = actionValueText(value);
+  if (!raw) return { short: "", full: "" };
+  const schemeMatch = /^([a-z][a-z0-9+.-]*:)\/\//i.exec(raw);
+  // 非 `//` 的 scheme（`mailto:` / `tel:` / `javascript:` …）后面没有 authority，
+  // 硬按 `user@host` 拆会把收件人当 userinfo 丢掉，直接退回「只显示类型」。
+  // WS-719：判断 scheme 时排除 `host:port`。`example.com:8080` / `localhost:3000`
+  // 的冒号前那段也长得像 scheme，一刀切会把无 scheme 的地址整条吃掉（回归）。
+  // 冒号后紧跟纯数字端口（端口后是结尾或 `/?#`）时按 host:port 处理。
+  if (!schemeMatch && /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(raw)) {
+    return { short: "", full: "" };
+  }
+  // 协议相对网址（`//example.com/x`）：没有 scheme，但 `//` 之后就是 authority。
+  const protocolRelative = !schemeMatch && raw.startsWith("//");
+  const scheme = schemeMatch ? schemeMatch[1] : "";
+  let rest = schemeMatch ? raw.slice(schemeMatch[0].length) : raw;
+  if (protocolRelative) rest = raw.slice(2);
+  const hashAt = rest.indexOf("#");
+  if (hashAt >= 0) rest = rest.slice(0, hashAt);
+  const queryAt = rest.indexOf("?");
+  if (queryAt >= 0) rest = rest.slice(0, queryAt);
+  const slashAt = rest.indexOf("/");
+  let authority = slashAt < 0 ? rest : rest.slice(0, slashAt);
+  const path = slashAt < 0 ? "" : rest.slice(slashAt);
+  const at = authority.lastIndexOf("@");
+  if (at >= 0) authority = authority.slice(at + 1);
+  authority = authority.trim();
+  if (!authority) return { short: "", full: "" };
+  if (!URL_AUTHORITY_RE.test(authority)) return { short: "", full: "" };
+  const pathTrimmed = path.replace(/\/+$/, "");
+  const short = authority + pathTrimmed;
+  return { short, full: scheme ? scheme + "//" + short : short };
+}
+
+/**
+ * 单条宏步骤的展示文本：格式仍由 ActionsIOPreview.macroStepDisplay() 决定，
+ * 这里只补一个空值兜底 —— 抽屉里新加的 `url:` 步骤默认值是 `https://`，脱敏后
+ * 变成空串，共享函数会给成悬空的 `url:`（「宏 · 1 步 · url:」）。空值时只留类型名。
+ * （不改共享函数：备份导入预览要保留「会执行的命令完整可见」的语义。）
+ */
+function actionMacroStepText(preview, step) {
+  const text = String(preview.macroStepDisplay(step) || "");
+  const s = step && typeof step === "object" ? step : {};
+  const stepType = String(s.type || "");
+  if (stepType && !actionValueText(s.value) && text === stepType + ":") return stepType;
+  return text;
+}
+
+/** 短目标与完整目标（title 用）一起算，保证两者同源、不会一处英文一处中文。 */
+function actionTargetParts(action) {
+  const a = action && typeof action === "object" ? action : {};
+  const type = String(a.type || "none");
+  if (type === "launch") {
+    const token = actionFirstToken(a.value);
+    if (!token) return { short: "", full: "" };
+    return { short: actionBasename(token), full: actionValueText(a.value) };
+  }
+  if (type === "command") {
+    const token = actionFirstToken(a.value);
+    if (!token) return { short: "", full: "" };
+    const base = actionBasename(token);
+    return {
+      short: actionHasMoreTokens(a.value) ? base + " …" : base,
+      full: actionValueText(a.value),
+    };
+  }
+  if (type === "url") return actionUrlParts(a.value);
+  if (type === "macro") {
+    const steps = Array.isArray(a.macro) ? a.macro : [];
+    if (!steps.length) return { short: "", full: "" };
+    // 展示规则（含 text:/paste: 只给长度）只此一份：备份导入预览与这里共用。
+    const preview = typeof ActionsIOPreview === "object" && ActionsIOPreview
+      ? ActionsIOPreview : null;
+    if (!preview) return { short: "", full: "" };
+    // WS-718：`url:` / `browser:` 步骤的值是整个网址，里面可能有 user:pass@ 与
+    // 查询串。备份导入预览要「会执行的命令完整可见」，所以不能改
+    // macroStepDisplay()；这里先把这两类步骤的值换成 host[:port]/path 再交给它，
+    // 首步与 title 都拿不到原文，脱敏规则也不会分叉。
+    const safe = steps.map((step) => {
+      if (!step || typeof step !== "object") return step;
+      const stepType = String(step.type || "");
+      if (stepType !== "url" && stepType !== "browser") return step;
+      return { ...step, value: actionUrlParts(step.value).short };
+    });
+    return {
+      short: actionMacroStepText(preview, safe[0]),
+      // 宏步骤之间用 ` -> ` 拼接（与 ActionsIOPreview.actionDisplay() 的宏分支一致）；
+      // 逐条仍由 macroStepDisplay() 出文本，只有「脱敏后为空」的步骤走空值兜底。
+      full: safe.map((step) => actionMacroStepText(preview, step)).join(ACTION_MACRO_STEP_JOIN),
+    };
+  }
+  return { short: "", full: "" };
+}
+
+/** 动作类型的文案（launch→启动程序、macro→宏 · N 步 …）；未知类型原样返回。 */
+function keyActionTypeLabel(action) {
   const type = (action && action.type) || "none";
   if (type === "none") return t("keys.act_none");
   if (type === "macro") {
@@ -60,6 +238,25 @@ function keyActionSummary(action) {
   if (type === "media") return t("ui.act_media");
   const known = ACTION_TYPES.find((a) => a.id === type);
   return known ? actionName(known) : type;
+}
+
+/** 行内短目标；没有可显示的目标时返回空串（调用方只写类型，不留孤零零的 ·）。 */
+function keyActionTarget(action) {
+  return actionTargetParts(action).short;
+}
+
+/** 行内摘要：「类型 · 目标」，空目标时只有类型。绝不返回空串。 */
+function keyActionSummary(action) {
+  const label = keyActionTypeLabel(action);
+  const target = keyActionTarget(action);
+  return target ? label + ACTION_SUMMARY_SEP + target : label;
+}
+
+/** 悬停全文：「类型 · 完整目标」，网址已去 userinfo 与 query、宏正文仍脱敏。 */
+function keyActionTitle(action) {
+  const label = keyActionTypeLabel(action);
+  const target = actionTargetParts(action).full;
+  return target ? label + ACTION_SUMMARY_SEP + target : label;
 }
 
 function keyItem(idx) {
@@ -106,8 +303,12 @@ function refreshKeyCard(idx) {
   const hid = keyHidText(item);
   const hidEl = $(".kc-hid", card);
   const actEl = $(".kc-act", card);
+  const mainEl = $(".kc-main", card);
   if (hidEl) hidEl.textContent = hid;
   if (actEl) actEl.textContent = keyActionSummary(item.action);
+  // 悬停看全文：行内只放得下程序名 / 首词，完整路径与命令行放这里。
+  // 网址的 userinfo 与 query、宏正文在 keyActionTitle 里已经摘掉，title 也不泄露。
+  if (mainEl) mainEl.title = keyActionTitle(item.action);
   const noAction = !item.action || (item.action.type || "none") === "none";
   card.dataset.noaction = noAction ? "1" : "0";
   if (typeof setCardRunning === "function") setCardRunning(card, undefined, undefined);
