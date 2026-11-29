@@ -877,3 +877,94 @@ test("WS-714：英文界面用英文类型词，分隔符不变", async () => {
   assert.equal(ctx.grid.children[0].querySelector(".kc-main").title, "Launch · C:\\tools\\vlc.exe");
   assert.equal(ctx.grid.children[1].querySelector(".kc-act").textContent, "Run command · git …");
 });
+
+/* ---------------- 用例：WS-718 宏 url:/browser: 步骤脱敏 + 畸形网址 ----------------
+ * WS-716 评审打回的两类泄露：宏里的 url:/browser: 步骤原样透传整段网址；
+ * 网址口令里带 / 或 ? 时 authority 被切早、userinfo 漏出来。
+ * 仍走生产入口 renderKeys() → refreshKeyCard()，断言行内与 title 两处。
+ */
+
+test("WS-718：宏首步是 url: 时只显示 host/path，查询串不进行内与 title", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "url:https://hooks.example.com/notify?token=SECRET123",
+    macro: [{ type: "url", value: "https://hooks.example.com/notify?token=SECRET123" }],
+  });
+  assert.equal(text, "宏 · 1 步 · url:hooks.example.com/notify");
+  assert.equal(title, "宏 · 1 步 · url:hooks.example.com/notify");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /SECRET123|token=/, "查询串不能出现在行内或 title");
+  }
+});
+
+test("WS-718：宏首步是 browser: 时去掉 userinfo 与查询串", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "browser:https://user:pw@intranet.example.com/admin?session=x",
+    macro: [{ type: "browser", value: "https://user:pw@intranet.example.com/admin?session=x" }],
+  });
+  assert.equal(text, "宏 · 1 步 · browser:intranet.example.com/admin");
+  assert.equal(title, "宏 · 1 步 · browser:intranet.example.com/admin");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pw|session=/, "账号口令与查询串不能出现在行内或 title");
+  }
+});
+
+test("WS-718：宏里 url: 不是首步时 title 也只拼脱敏后的值", async () => {
+  const { text, title } = await summarize({
+    type: "macro",
+    value: "key:ctrl+l\nurl:https://user:pw@example.com/a?token=1",
+    macro: [
+      { type: "key", value: "ctrl+l" },
+      { type: "url", value: "https://user:pw@example.com/a?token=1" },
+    ],
+  });
+  assert.equal(text, "宏 · 2 步 · key:ctrl+l");
+  assert.equal(title, "宏 · 2 步 · key:ctrl+l -> url:example.com/a");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pw|token=/, "title 里的后续步骤同样不能泄露");
+  }
+});
+
+test("WS-718：口令带 / 的畸形网址退回只显示类型，不露出半截口令", async () => {
+  const { text, title } = await summarize({ type: "url", value: "https://u:p/ss@example.com/a" });
+  assert.equal(text, "打开网址", "解析不出合法主机时只显示类型");
+  assert.equal(title, "打开网址");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /u:p|ss@|example\.com/, "畸形网址不能露出半截 userinfo");
+  }
+});
+
+test("WS-718：口令带 ? 的畸形网址退回只显示类型", async () => {
+  const { text, title } = await summarize({ type: "url", value: "https://user:pa?ss@example.com/a" });
+  assert.equal(text, "打开网址");
+  assert.equal(title, "打开网址");
+  for (const s of [text, title]) {
+    assert.doesNotMatch(s, /user:pa/, "半截口令不能出现在行内或 title");
+  }
+});
+
+test("WS-718：非 // 的 scheme（mailto:）不把收件人当成 userinfo", async () => {
+  const { text, title } = await summarize({ type: "url", value: "mailto:someone@example.com" });
+  assert.equal(text, "打开网址", "没有 authority 的 scheme 退回类型，不显示被截断的地址");
+  assert.equal(title, "打开网址");
+  assert.doesNotMatch(text, /example\.com/);
+});
+
+test("WS-718：首屏渲染的 title 属性就是脱敏后的全文（不靠 refreshKeyCard 补）", async () => {
+  const ctx = await loadApp();
+  const cfg = makeCfg(10);
+  cfg.keys[0].action = {
+    type: "macro",
+    value: "browser:https://user:pw@intranet.example.com/admin?session=x",
+    macro: [{ type: "browser", value: "https://user:pw@intranet.example.com/admin?session=x" }],
+  };
+  ctx.host.state.cfg = cfg;
+  ctx.host.renderKeys();
+
+  // harness 的 innerHTML 是桩，不会解析成 DOM：首屏 title 只能从模板串上断言。
+  const html = ctx.grid.children[0].innerHTML;
+  assert.match(html, /title="宏 · 1 步 · browser:intranet\.example\.com\/admin"/,
+    "首屏按钮属性要带脱敏后的 title");
+  assert.doesNotMatch(html, /user:pw|session=/, "首屏 HTML 也不能泄露 userinfo 与查询串");
+});

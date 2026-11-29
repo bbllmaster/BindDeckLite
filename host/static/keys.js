@@ -107,6 +107,11 @@ function actionBasename(token) {
   return parts[parts.length - 1] || s;
 }
 
+// host[:port]，或 [IPv6][:port]。host 里不允许出现 `@` `:` `/` `?` `#` 与空白：
+// 出现这些字符说明网址是畸形的（例如口令里带 `/` 或 `?`，authority 被切早），
+// 此时宁可只显示类型，也不能把半截 userinfo 当成主机显示出来。
+const URL_AUTHORITY_RE = /^(?:\[[0-9a-fA-F:.]+\]|[^\s:/@?#]+)(?::\d+)?$/;
+
 /**
  * 网址的展示片段。
  *
@@ -116,11 +121,19 @@ function actionBasename(token) {
  *   - 只取 host[:port] 之后的路径拼回去；
  *   - authority 里最后一个 `@` 之前是 userinfo，整段丢掉（绝不泄露口令）。
  * 解析不出主机（例如只剩 `https://`）时返回空串，由调用方退回「只显示类型」。
+ *
+ * WS-718：只剥「最后一个 @」不够。口令里带 `/` 或 `?` 时 authority 在字符
+ * 出现处就被切开了（`https://u:p/ss@example.com/a` → authority=`u:p`），
+ * 剥完 @ 仍然是半截口令。所以剥完之后再按 URL_AUTHORITY_RE 校验一遍：
+ * 仍含 `@`、或含 `:` 但后面不是纯数字端口，就整段作废。
  */
 function actionUrlParts(value) {
   const raw = actionValueText(value);
   if (!raw) return { short: "", full: "" };
   const schemeMatch = /^([a-z][a-z0-9+.-]*:)\/\//i.exec(raw);
+  // 非 `//` 的 scheme（`mailto:` / `tel:` / `javascript:` …）后面没有 authority，
+  // 硬按 `user@host` 拆会把收件人当 userinfo 丢掉，直接退回「只显示类型」。
+  if (!schemeMatch && /^[a-z][a-z0-9+.-]*:/i.test(raw)) return { short: "", full: "" };
   const scheme = schemeMatch ? schemeMatch[1] : "";
   let rest = schemeMatch ? raw.slice(schemeMatch[0].length) : raw;
   const hashAt = rest.indexOf("#");
@@ -134,6 +147,7 @@ function actionUrlParts(value) {
   if (at >= 0) authority = authority.slice(at + 1);
   authority = authority.trim();
   if (!authority) return { short: "", full: "" };
+  if (!URL_AUTHORITY_RE.test(authority)) return { short: "", full: "" };
   const pathTrimmed = path.replace(/\/+$/, "");
   const short = authority + pathTrimmed;
   return { short, full: scheme ? scheme + "//" + short : short };
@@ -165,9 +179,19 @@ function actionTargetParts(action) {
     const preview = typeof ActionsIOPreview === "object" && ActionsIOPreview
       ? ActionsIOPreview : null;
     if (!preview) return { short: "", full: "" };
+    // WS-718：`url:` / `browser:` 步骤的值是整个网址，里面可能有 user:pass@ 与
+    // 查询串。备份导入预览要「会执行的命令完整可见」，所以不能改
+    // macroStepDisplay()；这里先把这两类步骤的值换成 host[:port]/path 再交给它，
+    // 首步与 title 都拿不到原文，脱敏规则也不会分叉。
+    const safe = steps.map((step) => {
+      if (!step || typeof step !== "object") return step;
+      const stepType = String(step.type || "");
+      if (stepType !== "url" && stepType !== "browser") return step;
+      return { ...step, value: actionUrlParts(step.value).short };
+    });
     return {
-      short: String(preview.macroStepDisplay(steps[0]) || ""),
-      full: String(preview.actionDisplay(a) || ""),
+      short: String(preview.macroStepDisplay(safe[0]) || ""),
+      full: String(preview.actionDisplay({ ...a, macro: safe }) || ""),
     };
   }
   return { short: "", full: "" };
