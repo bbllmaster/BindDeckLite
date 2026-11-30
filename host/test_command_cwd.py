@@ -141,6 +141,29 @@ def test_file_path_is_rejected_as_cwd(tmp_path):
     assert "不是目录" in result["error"]
 
 
+def test_missing_directory_writes_one_row_even_after_record(tmp_path):
+    """WS-724: ``run_action`` + ``_record_action_result`` must not log twice.
+
+    The runtime path always ends with ``_record_action_result``; before the
+    fix its generic "动作失败: … 工作目录不可用 …" row repeated the warn
+    ``run_action`` had already written (acceptance says one row).
+    """
+    missing = str(tmp_path / "not-exist")
+    host_app._events.clear()
+    action = {"type": "command", "value": "git pull", "cwd": missing}
+
+    with mock.patch.object(host_app.subprocess, "Popen") as popen:
+        result = host_app.run_action(action, "dev-1", idx=2)
+        host_app._record_action_result("dev-1", 2, action, result)
+
+    assert popen.call_count == 0
+    rows = _rows(predicate=lambda e: e["kind"] == "action")
+    assert len(rows) == 1, \
+        f"目录不可用只允许一条 warn，实测 {len(rows)} 条：{[r['text'] for r in rows]}"
+    assert rows[0]["text"] == result["error"] == \
+        f"工作目录不可用：{missing}（目录不存在）"
+
+
 # ---------------------------------------------------------------------------
 # 清洗 / 校验：保留、剥离引号、丢弃非字符串与超长
 # ---------------------------------------------------------------------------
@@ -163,6 +186,28 @@ def test_clean_action_without_cwd_keeps_old_shape():
         {"type": "command", "value": "calc.exe", "macro": []})
     assert cleaned == {"type": "command", "value": "calc.exe", "macro": []}, \
         "没有目录时导出结构必须与旧版逐字相同（不升 schema）"
+
+
+def test_clean_action_drops_overlong_cwd_like_import():
+    """WS-724: export must apply the same cap as import.
+
+    Before the fix a 261-char cwd was exported and then dropped on import,
+    so a backup round-trip lost the directory with only a warn.
+    """
+    host_app._events.clear()
+    long_cwd = "C:\\" + "a" * host_app.COMMAND_CWD_MAX_LEN   # 超过 260
+    cleaned = host_app._clean_action(
+        {"type": "command", "value": "git pull", "macro": [], "cwd": long_cwd})
+
+    assert "cwd" not in cleaned, "超长目录在导出侧就丢掉，别写出导不回来的备份"
+    warns = _rows(kind="config", predicate=lambda e: e["level"] == "warn")
+    assert warns and long_cwd in warns[0]["text"]
+
+    # 恰好 260 字符仍然保留（上限本身是合法的）。
+    at_limit = "C:\\" + "a" * (host_app.COMMAND_CWD_MAX_LEN - 3)
+    assert len(at_limit) == host_app.COMMAND_CWD_MAX_LEN
+    assert host_app._clean_action(
+        {"type": "command", "value": "git pull", "cwd": at_limit})["cwd"] == at_limit
 
 
 @pytest.mark.parametrize("bad", [123, {"x": 1}, ["D:\\proj"], True, None])

@@ -1136,3 +1136,59 @@ test("WS-720：悬停标题追加目录，行内摘要仍只有「类型 · 首�
   const plain = await summarize({ type: "command", value: "git pull", macro: [] });
   assert.equal(plain.title, "执行命令 · git pull", "没有目录时标题与以前逐字一致");
 });
+
+/* ---------------- WS-724：草稿不能跨设备串味 ---------------- */
+
+/** 把抽屉里的 #kdAct 接到桩上，和真页面一样走 keys.js 的 onchange 接线。 */
+function bindActSelect(registry) {
+  registry["#kdAct"] = [makeEl("#kdAct")];
+  return registry["#kdAct"][0];
+}
+
+test("WS-724：设备 A 填过的目录不得出现在设备 B 的同号键上", async () => {
+  const { host, registry } = await loadApp();
+
+  // 设备 A：3 号键是 command，目录 D:\projA；打开抽屉即把目录写进草稿。
+  host.state.selected = "dev-A";
+  host.state.cfg = cfgWithCommandCwd("D:\\projA");
+  host.renderKeys();
+  const actA = bindActSelect(registry);
+  host.openKeyDrawer(2);
+
+  // 切到设备 B：同号键也是 command，但目录为空。
+  host.closeKeyDrawer(false);
+  host.state.selected = "dev-B";
+  host.state.cfg = cfgWithCommandCwd("");
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  // 真实接线：切到「打开网址」再切回「执行命令」。
+  actA.onchange({ target: { value: "url" } });
+  actA.onchange({ target: { value: "command" } });
+
+  const actionB = host.state.cfg.keys[2].action;
+  assert.equal(actionB.type, "command");
+  assert.equal(actionB.cwd, undefined,
+               "B 的按键不能带着 A 的目录 —— 那正是「错目录执行」（device:input 草稿键）");
+});
+
+test("WS-724：同设备重开抽屉时空目录会覆盖旧草稿", async () => {
+  const { host, registry } = await loadApp();
+
+  host.state.selected = "dev-A";
+  host.state.cfg = cfgWithCommandCwd("D:\\projA");
+  host.renderKeys();
+  const act = bindActSelect(registry);
+  host.openKeyDrawer(2);
+
+  // 配置被外部换掉（导入 / 重新读取）：同号键的目录变空，抽屉必须重新认值。
+  host.closeKeyDrawer(false);
+  host.state.cfg = cfgWithCommandCwd("");
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  act.onchange({ target: { value: "url" } });
+  act.onchange({ target: { value: "command" } });
+  assert.equal(host.state.cfg.keys[2].action.cwd, undefined,
+               "空 cwd 也要写进草稿，否则旧草稿会在切回命令时复活");
+});

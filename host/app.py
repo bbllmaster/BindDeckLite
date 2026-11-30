@@ -1622,7 +1622,16 @@ def _clean_action(action) -> dict:
     }
     cwd = _normalize_command_cwd(action.get("cwd"))
     if cleaned["type"] == "command" and cwd:
-        cleaned["cwd"] = cwd
+        # WS-724: the export applies the same length cap as the import.  A
+        # value only one side accepts makes the round trip lossy — exporting
+        # a 300-char cwd and then importing it silently dropped the field.
+        if len(cwd) > COMMAND_CWD_MAX_LEN:
+            add_event("config",
+                      t("log.command_cwd_too_long", cwd=cwd,
+                        limit=COMMAND_CWD_MAX_LEN),
+                      "", "warn")
+        else:
+            cleaned["cwd"] = cwd
     return cleaned
 
 
@@ -4863,7 +4872,10 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                 # for a directory that cannot host the command.
                 msg = t("log.command_cwd_unavailable", cwd=cwd, reason=problem)
                 add_event("action", msg, dev_id, "warn")
-                return {"ok": False, **_err(msg),
+                # WS-724: this row is the one the user needs; mark it so
+                # ``_record_action_result`` does not append a second
+                # "动作失败: … 工作目录不可用 …" line with the same text.
+                return {"ok": False, **_err(msg), "logged": True,
                         "action_type": kind, "target": target}
         started_at = time.monotonic()
         popen_kwargs = {"shell": True,
@@ -5153,6 +5165,12 @@ def _record_action_result(dev_id: str, idx: int, action: dict, result: dict,
         # WS-696: a launched command is not a finished action.  ``run_action``
         # already wrote the "命令已启动" row (and the exit code follows from the
         # waiter); writing "动作成功" here would repeat the old fake success.
+        return
+    if result.get("logged"):
+        # WS-724: the runner already wrote the only row this failure needs
+        # (e.g. the "工作目录不可用" warn).  The toast comes from the HTTP
+        # response's ``error``, so skipping the row loses no feedback —
+        # it only stops the same sentence appearing twice.
         return
     if result["ok"]:
         add_event("action", t("log.action_ok", label=label, type=atype, target=target), dev_id, "ok")
