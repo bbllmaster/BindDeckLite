@@ -87,6 +87,20 @@ function actionFirstToken(value) {
   return m ? m[0] : "";
 }
 
+/**
+ * 命令动作的工作目录（WS-720）：去空白、去掉一对首尾引号。
+ * 与 app.py `_normalize_command_cwd` 同一套规则 —— Explorer「复制为路径」会
+ * 把路径包在双引号里，悬停标题不该显示这对引号。空值 / 非字符串一律空串。
+ */
+function actionCwdText(cwd) {
+  let s = actionValueText(cwd);
+  if (s.length >= 2 && s.charAt(0) === s.charAt(s.length - 1)
+      && (s.charAt(0) === '"' || s.charAt(0) === "'")) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 /** 第一个 token 之后还有没有参数（引号规则与 actionFirstToken 一致）。 */
 function actionHasMoreTokens(value) {
   const s = actionValueText(value);
@@ -252,11 +266,20 @@ function keyActionSummary(action) {
   return target ? label + ACTION_SUMMARY_SEP + target : label;
 }
 
-/** 悬停全文：「类型 · 完整目标」，网址已去 userinfo 与 query、宏正文仍脱敏。 */
+/** 悬停全文：「类型 · 完整目标」，网址已去 userinfo 与 query、宏正文仍脱敏。
+ *  WS-720：命令带工作目录时再追加「· 目录 X」。行内摘要（keyActionSummary）
+ *  不变 —— 十个键都跑 `git pull` 时靠悬停区分，而不是把目录塞进摘要把
+ *  WS-714 的首词区分度又冲掉。 */
 function keyActionTitle(action) {
   const label = keyActionTypeLabel(action);
   const target = actionTargetParts(action).full;
-  return target ? label + ACTION_SUMMARY_SEP + target : label;
+  let title = target ? label + ACTION_SUMMARY_SEP + target : label;
+  const a = action && typeof action === "object" ? action : {};
+  if (String(a.type || "none") === "command") {
+    const cwd = actionCwdText(a.cwd);
+    if (cwd) title += ACTION_SUMMARY_SEP + t("keys.action_cwd", { cwd });
+  }
+  return title;
 }
 
 function keyItem(idx) {
@@ -557,7 +580,9 @@ function renderKeyDrawer() {
     if (typeof redetectMediaCapability === "function") redetectMediaCapability();
   };
   $("#kdAct").onchange = (e) => {
-    item.action = { type: e.target.value, value: "", macro: [] };
+    // WS-720：新动作对象由 actionForType() 生成，切回「执行命令」时会带回
+    // 上一次填的工作目录（类型切换一直会清空 value，目录不再跟着丢）。
+    item.action = actionForType(e.target.value, { dataset: { idx: String(idx) } });
     renderKeyDrawer();
     markDirty();
   };

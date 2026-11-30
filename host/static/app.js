@@ -1457,6 +1457,103 @@ function renderNoActionNote(holder, item) {
     : "ui.key_sends_hid_only");
 }
 
+/* ---------------- 命令动作的工作目录（WS-720） ----------------
+ * 切换动作类型会把 action 换成新对象（value 也清空）。目录不该跟着丢：
+ * 用户切去「打开网址」看一眼再切回「执行命令」，刚才那行 `D:\proj` 仍在。
+ * 草稿按输入编号（抽屉 = 键号，编码器 = enc-CW / enc-CCW）存在本页内存里，
+ * 不进 config.json，也不参与备份。 */
+const actionCwdDrafts = Object.create(null);
+
+/** 草稿键：单次渲染里 card 只会是 `{dataset:{idx}}` 这种轻量壳。 */
+function actionDraftKey(card) {
+  return card && card.dataset ? String(card.dataset.idx || "") : "";
+}
+
+/** 新建某类型的空动作；切回 command 时把草稿目录带回来。 */
+function actionForType(type, card) {
+  const next = { type, value: "", macro: [] };
+  const key = actionDraftKey(card);
+  const cwd = type === "command" && key ? actionCwdDrafts[key] : "";
+  if (cwd) next.cwd = cwd;
+  return next;
+}
+
+/** 「工作目录（可选）」一行：文本框 + 选择目录 + 清除。 */
+function renderCommandCwd(action, card) {
+  const key = actionDraftKey(card);
+  const field = document.createElement("div");
+  field.className = "cwd-field";
+  const label = document.createElement("label");
+  label.className = "field-label small";
+  label.textContent = t("ui.command_cwd_label");
+  field.appendChild(label);
+
+  const row = document.createElement("div");
+  row.className = "browse-row";
+  const input = document.createElement("input");
+  input.className = "in-val cwd";
+  input.value = action.cwd || "";
+  input.placeholder = t("ui.command_cwd_placeholder");
+  input.title = t("ui.command_cwd_hint");
+  // 已保存的目录先塞进草稿：否则「打开抽屉 → 切走类型 → 切回」会丢掉它。
+  if (key && action.cwd) actionCwdDrafts[key] = action.cwd;
+  input.oninput = () => {
+    action.cwd = input.value;
+    if (key) actionCwdDrafts[key] = input.value;
+    markDirty();
+  };
+
+  const pick = document.createElement("button");
+  pick.type = "button";
+  pick.className = "btn sm browse";
+  pick.textContent = t("ui.command_cwd_pick");
+  pick.title = t("ui.command_cwd_hint");
+  pick.onclick = async () => {
+    pick.disabled = true;
+    pick.textContent = t("ui.browsing");
+    try {
+      const res = await fetch("/api/browse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "dir" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        toast(data.error || t("ui.browse_unavailable"), "bad");
+        return;
+      }
+      if (data.path) {
+        input.value = data.path;
+        action.cwd = data.path;
+        if (key) actionCwdDrafts[key] = data.path;
+        markDirty();
+      }
+    } catch (e) {
+      toast(t("ui.command_cwd_pick_failed") + (e.message || e), "bad");
+    } finally {
+      pick.disabled = false;
+      pick.textContent = t("ui.command_cwd_pick");
+    }
+  };
+
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "btn secondary sm cwd-clear";
+  clear.textContent = t("ui.command_cwd_clear");
+  clear.onclick = () => {
+    input.value = "";
+    action.cwd = "";
+    if (key) actionCwdDrafts[key] = "";
+    markDirty();
+  };
+
+  row.appendChild(input);
+  row.appendChild(pick);
+  row.appendChild(clear);
+  field.appendChild(row);
+  return field;
+}
+
 function renderActionInput(holder, item, card) {
   const action = item.action || { type: "none", value: "" };
   holder.innerHTML = "";
@@ -1520,6 +1617,10 @@ function renderActionInput(holder, item, card) {
   };
   if (action.type !== "launch") {
     holder.appendChild(input);
+    // WS-720：命令动作多一行可选工作目录（编码器卡同一份渲染）。
+    if (action.type === "command") {
+      holder.appendChild(renderCommandCwd(action, card));
+    }
     return;
   }
 
@@ -1903,7 +2004,9 @@ function renderEncoderActions() {
     const btn = row.querySelector("button");
 
     sel.onchange = () => {
-      actions[dir] = { type: sel.value, value: "", macro: [] };
+      // WS-720：actionForType() 保留该方向上一次填的工作目录。
+      actions[dir] = actionForType(sel.value,
+                                   { dataset: { idx: "enc-" + dir } });
       row.dataset.noaction = (!actions[dir] || (actions[dir].type || "none") === "none") ? "1" : "0";
       renderActionInput(holder, { action: actions[dir] },
                        { dataset: { idx: "enc-" + dir } });

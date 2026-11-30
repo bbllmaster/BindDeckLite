@@ -996,6 +996,14 @@ textarea.macro { resize: vertical; font-family: ui-monospace, Consolas, monospac
 .browse-row input:focus { border-color: var(--accent-dim); }
 .browse-row .btn { flex: none; }
 .browse-row .btn:disabled { opacity: 0.65; cursor: wait; }
+
+/* WS-720：命令动作的可选工作目录（按键抽屉与编码器卡共用同一份渲染）。
+   编码器卡是窄栏：空间不够时整行换行，绝不产生横向滚动。 */
+.cwd-field { margin-top: var(--sp-3); }
+.cwd-field .field-label { display: block; margin-bottom: var(--sp-2); }
+.cwd-field .browse-row { flex-wrap: wrap; }
+.cwd-field .browse-row input { flex: 1 1 10em; min-width: 0; }
+.cwd-field .browse-row .btn { flex: 0 0 auto; }
 .desk-badge {
   font-size: var(--fs-cap); font-weight: 500; color: var(--muted);
   border: 1px solid var(--line); border-radius: var(--r-pill); padding: var(--sp-1) var(--sp-2);
