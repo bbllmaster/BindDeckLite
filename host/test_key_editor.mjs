@@ -183,7 +183,10 @@ async function loadApp() {
     registry[sel] = [m];
   });
   ["#keyHint", "#keyDrawer", "#keyDrawerBody", "#keyDrawerTitle", "#kdTest",
-    "#btnKeyDrawerClose", "#keyDrawerBackdrop", "#noticeCenter"].forEach((sel) => {
+    "#btnKeyDrawerClose", "#keyDrawerBackdrop", "#noticeCenter",
+    // WS-720：抽屉的动作参数容器；具名注册后 document.querySelector 每次都
+    // 返回同一个桩，用例才能读到 renderActionInput 真正挂上去的子节点。
+    "#kdValueBox"].forEach((sel) => {
     registry[sel] = [makeEl(sel)];
   });
   registry["#keyDrawerBackdrop"][0].hidden = true;
@@ -203,6 +206,11 @@ globalThis.__host = {
   redetectMediaCapability: typeof redetectMediaCapability === "function" ? redetectMediaCapability : null,
   // WS-696：命令动作只回 started，toast 走单独的文案分支。
   testKeyAction: typeof testKeyAction === "function" ? testKeyAction : null,
+  // WS-720：命令动作的工作目录（抽屉 / 编码器卡共用渲染与草稿）。
+  renderActionInput: typeof renderActionInput === "function" ? renderActionInput : null,
+  actionForType: typeof actionForType === "function" ? actionForType : null,
+  keyActionTitle: typeof keyActionTitle === "function" ? keyActionTitle : null,
+  keyActionSummary: typeof keyActionSummary === "function" ? keyActionSummary : null,
 };
 `, sandbox, { filename: "app.js" });
 
@@ -1015,4 +1023,172 @@ test("WS-719：宏首步是脱敏后为空的 url: 时不出现悬空冒号", as
   assert.equal(text, "宏 · 1 步 · url");
   assert.equal(title, "宏 · 1 步 · url");
   assert.doesNotMatch(text, /url:$/, "空值不能留下悬空的冒号");
+});
+
+/* ---------------- WS-720：命令动作的可选工作目录 ---------------- */
+
+/** 深度优先按 class 找桩节点（抽屉的目录行是嵌套的 div.browse-row）。 */
+function findByClass(el, cls) {
+  if (!el || !el.classList) return null;
+  if (el.classList.contains(cls)) return el;
+  for (const child of el.children || []) {
+    const hit = findByClass(child, cls);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function cfgWithCommandCwd(cwd) {
+  const cfg = makeCfg(10);
+  cfg.keys[2] = {
+    code: 242, label: "F15", mods: 0,
+    action: { type: "command", value: "git pull", macro: [], cwd },
+  };
+  return cfg;
+}
+
+test("WS-720：抽屉的 command 分支出现工作目录输入并预填已保存值", async () => {
+  const { host, registry } = await loadApp();
+  host.state.cfg = cfgWithCommandCwd("D:\\proj");
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  const holder = registry["#kdValueBox"][0];
+  const cwdInput = findByClass(holder, "cwd");
+  assert.ok(cwdInput, "执行命令必须渲染「工作目录（可选）」输入，否则只能继续用 cd /d 绕");
+  assert.equal(cwdInput.value, "D:\\proj");
+  assert.match(cwdInput.placeholder, /启动目录/, "placeholder 要说明默认是上位机启动目录");
+  assert.ok(cwdInput.title, "目录输入要有 title 说明相对命令在该目录执行");
+  assert.ok(findByClass(holder, "browse"), "要有「选择…」目录选择按钮（复用 /api/browse kind=dir）");
+});
+
+test("WS-720：编码器卡同一个渲染函数也有目录输入（窄栏两个入口一致）", async () => {
+  const { host, document } = await loadApp();
+  const holder = document.createElement("div");
+  const action = { type: "command", value: "npm run dev", macro: [], cwd: "" };
+
+  host.renderActionInput(holder, { action },
+                         { dataset: { idx: "enc-CW" } });
+
+  const cwdInput = findByClass(holder, "cwd");
+  assert.ok(cwdInput, "编码器卡的方向动作也走 renderActionInput，必须同样有目录行");
+  assert.equal(cwdInput.value, "");
+});
+
+test("WS-720：切走动作类型再切回，已填目录仍在，命令文本照旧清空", async () => {
+  const { host, registry } = await loadApp();
+  const cfg = cfgWithCommandCwd("");
+  host.state.cfg = cfg;
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  const item = cfg.keys[2];
+  const holder = registry["#kdValueBox"][0];
+  const cwdInput = findByClass(holder, "cwd");
+  cwdInput.value = "D:\\work dir\\项目";
+  cwdInput.oninput();
+  assert.equal(item.action.cwd, "D:\\work dir\\项目", "输入即写回动作（草稿同步）");
+
+  // #kdAct 的 onchange 走生产 actionForType()：类型换了，value 清空，目录保留。
+  item.action = host.actionForType("url", { dataset: { idx: "2" } });
+  assert.equal(item.action.type, "url");
+  assert.equal(item.action.cwd, undefined, "目录只属于命令动作");
+
+  item.action = host.actionForType("command", { dataset: { idx: "2" } });
+  assert.equal(item.action.cwd, "D:\\work dir\\项目",
+               "切回执行命令时目录不能丢（草稿里存着）");
+  assert.equal(item.action.value, "", "命令文本仍按旧行为清空");
+});
+
+test("WS-720：清除按钮同时清掉草稿，再切回来不会复活旧目录", async () => {
+  const { host, registry } = await loadApp();
+  const cfg = cfgWithCommandCwd("D:\\proj");
+  host.state.cfg = cfg;
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  const item = cfg.keys[2];
+  const holder = registry["#kdValueBox"][0];
+  findByClass(holder, "cwd-clear").onclick();
+  assert.equal(item.action.cwd, "");
+  assert.equal(findByClass(holder, "cwd").value, "");
+
+  item.action = host.actionForType("url", { dataset: { idx: "2" } });
+  item.action = host.actionForType("command", { dataset: { idx: "2" } });
+  assert.equal(item.action.cwd, undefined, "清空后不应从草稿里带回旧值");
+});
+
+test("WS-720：悬停标题追加目录，行内摘要仍只有「类型 · 首词 …」", async () => {
+  const withCwd = await summarize({
+    type: "command", value: "git pull", macro: [], cwd: "D:\\proj",
+  });
+  assert.equal(withCwd.text, "执行命令 · git …",
+               "行内摘要不能被目录污染（WS-714 的首词区分度要保留）");
+  assert.equal(withCwd.title, "执行命令 · git pull · 目录 D:\\proj",
+               "两个都跑 git pull 的键靠悬停区分");
+
+  const quoted = await summarize({
+    type: "command", value: "git pull", macro: [], cwd: '"D:\\My Project"',
+  });
+  assert.equal(quoted.title, "执行命令 · git pull · 目录 D:\\My Project",
+               "粘贴的带引号路径在标题里也不显示引号");
+
+  const plain = await summarize({ type: "command", value: "git pull", macro: [] });
+  assert.equal(plain.title, "执行命令 · git pull", "没有目录时标题与以前逐字一致");
+});
+
+/* ---------------- WS-724：草稿不能跨设备串味 ---------------- */
+
+/** 把抽屉里的 #kdAct 接到桩上，和真页面一样走 keys.js 的 onchange 接线。 */
+function bindActSelect(registry) {
+  registry["#kdAct"] = [makeEl("#kdAct")];
+  return registry["#kdAct"][0];
+}
+
+test("WS-724：设备 A 填过的目录不得出现在设备 B 的同号键上", async () => {
+  const { host, registry } = await loadApp();
+
+  // 设备 A：3 号键是 command，目录 D:\projA；打开抽屉即把目录写进草稿。
+  host.state.selected = "dev-A";
+  host.state.cfg = cfgWithCommandCwd("D:\\projA");
+  host.renderKeys();
+  const actA = bindActSelect(registry);
+  host.openKeyDrawer(2);
+
+  // 切到设备 B：同号键也是 command，但目录为空。
+  host.closeKeyDrawer(false);
+  host.state.selected = "dev-B";
+  host.state.cfg = cfgWithCommandCwd("");
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  // 真实接线：切到「打开网址」再切回「执行命令」。
+  actA.onchange({ target: { value: "url" } });
+  actA.onchange({ target: { value: "command" } });
+
+  const actionB = host.state.cfg.keys[2].action;
+  assert.equal(actionB.type, "command");
+  assert.equal(actionB.cwd, undefined,
+               "B 的按键不能带着 A 的目录 —— 那正是「错目录执行」（device:input 草稿键）");
+});
+
+test("WS-724：同设备重开抽屉时空目录会覆盖旧草稿", async () => {
+  const { host, registry } = await loadApp();
+
+  host.state.selected = "dev-A";
+  host.state.cfg = cfgWithCommandCwd("D:\\projA");
+  host.renderKeys();
+  const act = bindActSelect(registry);
+  host.openKeyDrawer(2);
+
+  // 配置被外部换掉（导入 / 重新读取）：同号键的目录变空，抽屉必须重新认值。
+  host.closeKeyDrawer(false);
+  host.state.cfg = cfgWithCommandCwd("");
+  host.renderKeys();
+  host.openKeyDrawer(2);
+
+  act.onchange({ target: { value: "url" } });
+  act.onchange({ target: { value: "command" } });
+  assert.equal(host.state.cfg.keys[2].action.cwd, undefined,
+               "空 cwd 也要写进草稿，否则旧草稿会在切回命令时复活");
 });

@@ -1583,17 +1583,56 @@ class ActionsImportError(ValueError):
     """A user-facing (Chinese) reason why a backup file must be rejected whole."""
 
 
+# WS-720: Windows paths top out at 260 characters.  A longer ``cwd`` is junk
+# (or a pasted blob), so the import drops it instead of letting Popen fail with
+# an opaque OSError later.  Not a schema change: the field stays optional.
+COMMAND_CWD_MAX_LEN = 260
+
+
+def _normalize_command_cwd(value) -> str:
+    """Normalize ``action.cwd``: trim, strip one matched quote pair, else ``""``.
+
+    Explorer's「复制为路径」wraps the path in double quotes; users paste that
+    verbatim.  Quotes are only removed when they match at both ends, so a path
+    that legitimately contains a quote somewhere inside is left alone.
+    """
+    if not isinstance(value, str):
+        return ""
+    cwd = value.strip()
+    if len(cwd) >= 2 and cwd[0] == cwd[-1] and cwd[0] in "\"'":
+        cwd = cwd[1:-1].strip()
+    return cwd
+
+
 def _clean_action(action) -> dict:
-    """Export-safe copy of one action: only type/value/macro, nothing else."""
+    """Export-safe copy of one action: type/value/macro (+ optional command cwd).
+
+    WS-720: ``cwd`` rides along for ``command`` actions only, and only when it
+    is non-empty — an action without a working directory keeps the exact old
+    shape, so backups stay byte-compatible and no schema bump is needed.
+    """
     action = action if isinstance(action, dict) else {}
     macro = action.get("macro")
     if not isinstance(macro, list):
         macro = []
-    return {
+    cleaned = {
         "type": action.get("type", "none"),
         "value": action.get("value", ""),
         "macro": copy.deepcopy(macro),
     }
+    cwd = _normalize_command_cwd(action.get("cwd"))
+    if cleaned["type"] == "command" and cwd:
+        # WS-724: the export applies the same length cap as the import.  A
+        # value only one side accepts makes the round trip lossy — exporting
+        # a 300-char cwd and then importing it silently dropped the field.
+        if len(cwd) > COMMAND_CWD_MAX_LEN:
+            add_event("config",
+                      t("log.command_cwd_too_long", cwd=cwd,
+                        limit=COMMAND_CWD_MAX_LEN),
+                      "", "warn")
+        else:
+            cleaned["cwd"] = cwd
+    return cleaned
 
 
 def build_actions_export(cfg: dict) -> dict:
@@ -1657,8 +1696,23 @@ def _validate_action(action, where) -> dict:
             raise ActionsImportError(t(
                 "error.actions_import_bad_step", where=where,
                 step=step_no, type=stype))
-    return {"type": kind, "value": action.get("value", ""),
-            "macro": copy.deepcopy(macro)}
+    normalized = {"type": kind, "value": action.get("value", ""),
+                  "macro": copy.deepcopy(macro)}
+    # WS-720: ``cwd`` is optional and never validated against the filesystem
+    # here — a backup may come from another machine where the directory does
+    # exist.  Only a non-string or an over-long value is dropped (with a warn),
+    # so importing remains a "reject the file whole" operation only for real
+    # structural errors.
+    cwd = _normalize_command_cwd(action.get("cwd"))
+    if kind == "command" and cwd:
+        if len(cwd) > COMMAND_CWD_MAX_LEN:
+            add_event("config",
+                      t("log.command_cwd_too_long", cwd=cwd,
+                        limit=COMMAND_CWD_MAX_LEN, where=where),
+                      "", "warn")
+        else:
+            normalized["cwd"] = cwd
+    return normalized
 
 
 def validate_actions_import(data) -> dict:
@@ -4702,6 +4756,26 @@ def _command_creationflags() -> int:
     return 0
 
 
+def _command_cwd_problem(cwd: str) -> str:
+    """Why *cwd* cannot host a command, or ``""`` when it can (WS-720).
+
+    Checked before ``Popen`` so a mistyped / deleted / renamed directory turns
+    into one named log row instead of a bare "exit code 1" with no hint.  The
+    message is shared by the log row and the returned error, so the toast and
+    the log name the same path for the same reason.
+    """
+    try:
+        if not os.path.exists(cwd):
+            return t("log.command_cwd_missing")
+        if not os.path.isdir(cwd):
+            return t("log.command_cwd_not_dir")
+        if not os.access(cwd, os.R_OK | os.X_OK):
+            return t("log.command_cwd_no_access")
+    except OSError:
+        return t("log.command_cwd_no_access")
+    return ""
+
+
 def _wait_command(proc, dev_id: str, label: str, cmd: str, t0: float):
     """Reap one launched command and log its real exit code (WS-696).
 
@@ -4787,10 +4861,29 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
 
     if kind == "command":
         row_label = label or _action_label(idx, dev_id)
+        # WS-720: optional working directory.  Empty keeps today's behaviour
+        # byte-for-byte (the child inherits the host process CWD, no log
+        # segment); non-empty runs the command inside it.
+        cwd = _normalize_command_cwd(action.get("cwd"))
+        if cwd:
+            problem = _command_cwd_problem(cwd)
+            if problem:
+                # Never start a process — and never enter the running state —
+                # for a directory that cannot host the command.
+                msg = t("log.command_cwd_unavailable", cwd=cwd, reason=problem)
+                add_event("action", msg, dev_id, "warn")
+                # WS-724: this row is the one the user needs; mark it so
+                # ``_record_action_result`` does not append a second
+                # "动作失败: … 工作目录不可用 …" line with the same text.
+                return {"ok": False, **_err(msg), "logged": True,
+                        "action_type": kind, "target": target}
         started_at = time.monotonic()
+        popen_kwargs = {"shell": True,
+                        "creationflags": _command_creationflags()}
+        if cwd:
+            popen_kwargs["cwd"] = cwd
         try:
-            proc = subprocess.Popen(value, shell=True,
-                                    creationflags=_command_creationflags())
+            proc = subprocess.Popen(value, **popen_kwargs)
         except (FileNotFoundError, PermissionError, OSError) as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}",
                     "action_type": kind, "target": target}
@@ -4800,9 +4893,17 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
         # WS-696: "started" is the only immediate claim.  The start row is
         # written here, before the waiter exists, so a fast command can never
         # log its exit code ahead of "命令已启动".
-        add_event("action",
-                  t("log.command_started", label=row_label, cmd=target),
-                  dev_id, "info")
+        # WS-720: name the directory on the same row so a later failure is
+        # explainable without opening config.json.
+        if cwd:
+            add_event("action",
+                      t("log.command_started_cwd", label=row_label,
+                        cmd=target, cwd=cwd),
+                      dev_id, "info")
+        else:
+            add_event("action",
+                      t("log.command_started", label=row_label, cmd=target),
+                      dev_id, "info")
         waiter = threading.Thread(
             target=_wait_command,
             args=(proc, dev_id, row_label, value, started_at),
@@ -5064,6 +5165,12 @@ def _record_action_result(dev_id: str, idx: int, action: dict, result: dict,
         # WS-696: a launched command is not a finished action.  ``run_action``
         # already wrote the "命令已启动" row (and the exit code follows from the
         # waiter); writing "动作成功" here would repeat the old fake success.
+        return
+    if result.get("logged"):
+        # WS-724: the runner already wrote the only row this failure needs
+        # (e.g. the "工作目录不可用" warn).  The toast comes from the HTTP
+        # response's ``error``, so skipping the row loses no feedback —
+        # it only stops the same sentence appearing twice.
         return
     if result["ok"]:
         add_event("action", t("log.action_ok", label=label, type=atype, target=target), dev_id, "ok")
