@@ -144,6 +144,7 @@ function loadApp({ preloadZh = true } = {}) {
   // app.js 的顶层绑定是词法作用域，追加一段把它暴露出来（不改生产代码）。
   // 新增的绑定用 typeof 兜底：改动前的 app.js 里没有它们，测试要失败在**断言**
   // 上（而不是 ReferenceError），才看得出是「行为没实现」而不是「脚本炸了」。
+  run("portal_state.js");
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");
   vm.runInContext(appSrc + `
 globalThis.__host = {

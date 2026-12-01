@@ -1962,6 +1962,11 @@ def _on_ble_diag(dev_id: str, text: str, level: str):
     not reachable, instead of guessing from the console (which the packaged
     exe does not even have).
     """
+    # WS-732: 配网退出后第一次连上，写「已从配网模式恢复」而不是通用的
+    # 「连接已恢复」——两条同义日志只会让日志页更难读。_portal_restore() 也
+    # 会留下 WS-706 的去重标记，所以看门狗那边不会再来一条「已重新连接」。
+    if text == t("log.ble_connected_again") and _portal_restore(dev_id):
+        return
     add_event("ble", text, dev_id, level)
     if text == t("log.ble_connected_again"):
         # WS-706: remember that this recovery already owns the log line, so
@@ -1999,6 +2004,128 @@ _link_active_until = {}
 _link_active_global_until = 0.0
 _link_watch_quit = False
 _link_watch_thread = None
+
+# --- WS-732: expected offline (「配网中」) ---------------------------------
+# 「进入配网模式」让设备主动断 BLE 并停止广播，默认 5 分钟（手机可延长，最迟
+# 30 分钟）——比 ``ble_link.STALE_AFTER`` 的 90 秒长得多。没有这条记录，设备会
+# 从 ``/api/status`` 里消失，界面于是提示「未发现设备 / 请给设备上电」，而设备
+# 就在桌上、热点还开着。
+#
+# 记录只活在内存里（重启上位机即丢，绝不写 config.json），并且有硬上限：一条
+# 发出后设备并未真正重启的命令，最多让界面停在「配网中」30 分钟就会自动回落，
+# 不会永久卡死。
+PORTAL_SOFT_SECONDS = 300.0     # 「通常 5 分钟内自动恢复」
+PORTAL_HARD_SECONDS = 1800.0    # 超过它回落成普通「未连接」
+# 命令发出到固件真正重启之间，链路还会连着约 250 ms。这段时间仍按「配网中」
+# 上报，界面不会先闪一下「已连接」；超过它仍然连着，就说明命令没有生效。
+PORTAL_TRANSITION_SECONDS = 3.0
+# dev_id -> {"kind": "portal", "since", "soft_until", "hard_until"}
+_expected_offline = {}
+# dev_id -> {"since", "expired_at", "address"} —— 硬上限之后**仍然保留的那一行**（WS-736）。
+# 硬上限只结束「配网中」判定，不结束这一行：设备还在桌上，只是不再算配网中，
+# 界面该显示普通「未连接」而不是「未发现设备 / 请给设备上电」。这一行一直留到
+# 设备重连，或用户点「重新扫描」重新发现设备为止（与父任务 WS-732 验收一致）。
+_offline_rows = {}
+
+
+def mark_expected_offline(dev_id: str, kind: str = "portal", now=None) -> dict:
+    """Record that *we* told this deck to go offline on purpose (WS-732).
+
+    Called only after the command really was written (``sent:true``); a deck
+    that never got the line stays in the ordinary "not connected" flow.  A
+    second portal request restarts both windows instead of stacking them.
+
+    WS-736: 顺手记下此刻的 BLE 地址。链路被回收后设备本来就查不到地址了，
+    硬上限之后那条「未连接」行的副标题还得有东西可写（否则只剩一个名字）。
+    """
+    now = time.time() if now is None else now
+    address = ""
+    try:
+        for dev in ble.devices():
+            if dev.get("dev_id") == (dev_id or ""):
+                address = dev.get("address") or ""
+                break
+    except Exception as e:  # noqa: BLE001 - BLE 不可用时只丢地址，不丢状态
+        print("[app] portal address:", e)
+    rec = {"kind": kind,
+           "since": now,
+           "soft_until": now + PORTAL_SOFT_SECONDS,
+           "hard_until": now + PORTAL_HARD_SECONDS,
+           "address": address}
+    with _lock:
+        _expected_offline[dev_id or ""] = rec
+        # 新的一次配网作废旧的那条保底行：同一台设备只有一行。
+        _offline_rows.pop(dev_id or "", None)
+    return dict(rec)
+
+
+def expected_offline_entry(dev_id: str, now=None):
+    """The live expected-offline record for ``dev_id``, or None.
+
+    The hard cap is enforced here rather than by a background timer, so every
+    reader (status endpoint, BLE prune guard, watchdog) sees the same answer:
+    once ``hard_until`` has passed the record is gone and the deck falls back
+    to the ordinary "未连接" state.
+
+    WS-736: 回落指的是**判定**回落，不是把设备行删掉。记录出窗时移进
+    ``_offline_rows``，``device_list()`` 继续给这台设备一行 ``connected:false``
+    + ``expected_offline:null``；``offline_guard`` 从这里读，所以 BLE 链路的
+    回收、按钮门控、「重新扫描」都在同一刻恢复。
+    """
+    now = time.time() if now is None else now
+    with _lock:
+        rec = _expected_offline.get(dev_id or "")
+        if rec is None:
+            return None
+        if now >= rec["hard_until"]:
+            _expected_offline.pop(dev_id or "", None)
+            _offline_rows[dev_id or ""] = {"since": rec["since"],
+                                           "expired_at": rec["hard_until"],
+                                           "address": rec.get("address", "")}
+            return None
+        return dict(rec)
+
+
+def drop_retained_offline_row(dev_id: str):
+    """The deck is back (reconnected): its row comes from BLE again."""
+    with _lock:
+        return _offline_rows.pop(dev_id or "", None)
+
+
+def clear_retained_offline_rows():
+    """「重新扫描」= 用户主动重新发现设备：硬上限之后的保底行就此回收。
+
+    正在配网（未到硬上限）的记录不受影响——那条记录由 ``_expected_offline``
+    单独持有，所以父任务验收的「配网期间重新扫描只补充其他设备」仍然成立。
+    """
+    with _lock:
+        _offline_rows.clear()
+
+
+def expected_offline_active(dev_id: str) -> bool:
+    """Boolean form, used as the BLE manager's ``offline_guard`` (WS-732)."""
+    return expected_offline_entry(dev_id) is not None
+
+
+def clear_expected_offline(dev_id: str):
+    """Forget the record without logging; returns it when there was one."""
+    with _lock:
+        return _expected_offline.pop(dev_id or "", None)
+
+
+def _portal_restore(dev_id: str) -> bool:
+    """The deck is back: drop the record and write the one line that says so.
+
+    Returns True when this call consumed a record, i.e. the caller's own
+    「已重新连接」 line would be a second way of saying the same thing.
+    """
+    if clear_expected_offline(dev_id) is None:
+        return False
+    add_event("ble", t("log.portal_restored"), dev_id, "ok")
+    with _lock:
+        # WS-706: 这条恢复日志已经占了这个位置，看门狗不再补一条同义的。
+        _link_recovered_at[dev_id or ""] = time.time()
+    return True
 
 
 def disconnect_notice(prev_connected, now_connected, conn_since, now,
@@ -2088,6 +2215,11 @@ def _link_watch_sample(now=None, devices=None) -> list:
             continue
         name = dev.get("name") or key
         connected = bool(dev.get("connected"))
+        # WS-732: a deck we sent into config mode is *expected* to be offline
+        # for minutes. Treat the whole hard-cap window like the 20 s
+        # self-initiated window: no notification, and the log line says we
+        # caused it. Nothing is written here — the record is only read.
+        portal = expected_offline_entry(dev_id)
         with _lock:
             st = _link_state.get(key)
             if st is None:
@@ -2098,6 +2230,8 @@ def _link_watch_sample(now=None, devices=None) -> list:
             suppress = max(_link_active_until.get(key, 0.0),
                            _link_active_until.get(dev_id, 0.0),
                            _link_active_global_until)
+            if portal is not None:
+                suppress = max(suppress, portal["hard_until"])
             decision = disconnect_notice(
                 prev, connected, st["since"], now, st["notified_at"], suppress,
                 notify_enabled, tray_active, window_hidden)
@@ -2109,12 +2243,17 @@ def _link_watch_sample(now=None, devices=None) -> list:
                 # an existing 「连接已恢复」 from _note_link_connected() stays the
                 # single line for a connect-failure recovery (WS-706: a drop
                 # followed by failed retries reaches us through *both* paths).
+                # WS-732: a portal return writes 「已从配网模式恢复」 instead —
+                # it is the same edge, just a more precise sentence.
+                portal_restored = _portal_restore(dev_id) if dev_id else False
                 recovered = False
                 for k in (dev_id, key):
                     at = _link_recovered_at.pop(k, None)
                     if at is not None and 0.0 <= now - at <= LINK_RECOVERY_DEDUPE_S:
                         recovered = True
-                if not st["noticed"] or recovered:
+                if portal_restored:
+                    decision = dict(decision, log=None, notify_reason="portal_restored")
+                elif not st["noticed"] or recovered:
                     decision = dict(decision, log=None, notify_reason="recovered_elsewhere")
                 st["noticed"] = False
                 st["since"] = now
@@ -2399,7 +2538,9 @@ def sysinfo_view(payload: str, dev_id: str = "") -> dict:
 
 ble = BleLinkManager(on_line=lambda dev_id, line: _on_line(dev_id, line),
                      cache_path=os.path.join(DATA_DIR, "ble_cache.json"),
-                     on_diag=_on_ble_diag)
+                     on_diag=_on_ble_diag,
+                     # WS-732: 配网中的设备不能按 90 秒无人认领回收。
+                     offline_guard=expected_offline_active)
 
 
 def _record_enc_rotation(dev_id: str, direction: str):
@@ -2780,10 +2921,48 @@ def _on_line(dev_id: str, line: str):
 def device_list():
     with _lock:
         known = {d.get("dev_id", ""): d for d in ble.devices()}
+    now = time.time()
+    # WS-732: 送进配网的设备已经主动断了 BLE，迟早（甚至已经被）从
+    # ``ble.devices()`` 里消失。记录有效期内仍然要有一行——否则前端会把
+    # 「配网中」渲染成「未发现设备 / 请给设备上电」。
+    expected = {}
+    with _lock:
+        candidates = list(_expected_offline)
+    for dev_id in candidates:
+        rec = expected_offline_entry(dev_id, now)
+        if rec is None:
+            continue
+        expected[dev_id] = rec
+        if dev_id in known:
+            continue
+        known[dev_id] = {"dev_id": dev_id, "name": "", "address": rec.get("address", ""),
+                         "connected": False, "last_error": None}
+    # WS-736: 硬上限之后这一行还得在。它不再是「配网中」（那张记录上面已经
+    # 清掉，``offline_guard`` 也是 False），只是一台普通的「未连接」设备，
+    # 配置取本机存档；直到设备重连（这里丢掉保底标记，行交回 BLE）或用户点
+    # 「重新扫描」（``/api/scan`` 清空整张表）为止。
+    with _lock:
+        retained = {k: dict(v) for k, v in _offline_rows.items()}
+    for dev_id, retained_row in retained.items():
+        if known.get(dev_id, {}).get("connected"):
+            drop_retained_offline_row(dev_id)
+            continue
+        known.setdefault(dev_id, {"dev_id": dev_id, "name": "",
+                                  "address": retained_row.get("address", ""),
+                                  "connected": False, "last_error": None})
+
     out = []
     for dev_id, info in known.items():
         cfg = device_cfg(dev_id, name=info.get("name", ""))
-        connected = bool(info.get("connected"))
+        rec = expected.get(dev_id)
+        if (rec is not None and info.get("connected")
+                and now - rec["since"] > PORTAL_TRANSITION_SECONDS):
+            # 命令已写入 3 秒后链路仍然连着 = 那条命令没生效（不是这台设备 /
+            # 固件没响应）。记录作废，回到普通「已连接」，用户可以立刻再点
+            # 一次；3 秒以内则算「正在进入配网」，照旧按配网中显示。
+            clear_expected_offline(dev_id)
+            rec = None
+        connected = bool(info.get("connected")) and rec is None
         # WS-321: ask a freshly connected deck for its host binding once, so the
         # device page shows the real state without the user pressing refresh.
         if connected and dev_id not in _bond_queried:
@@ -2799,6 +2978,14 @@ def device_list():
             # WS-395: why this deck is not reachable (None when there is no
             # known failure). Lets the UI say more than "not connected".
             "last_error": info.get("last_error"),
+            # WS-732: "portal" while a config-mode window is open, else None.
+            # Additive: an old front-end ignores it and keeps the old wording.
+            "expected_offline": rec["kind"] if rec else None,
+            # ``age`` drives the "…（可能已在手机延长）" wording after 5 min.
+            # The server decides ``soft`` because the browser's clock may not be
+            # this machine's; both are recomputed on every poll.
+            "expected_offline_age": round(now - rec["since"], 1) if rec else None,
+            "expected_offline_soft": bool(rec and now >= rec["soft_until"]),
             "chip": cfg.get("chip", ""),
             "fw": cfg.get("fw", {}),
             "bond": cfg.get("bond", {"bound": False, "addr": ""}),
@@ -5612,8 +5799,13 @@ def api_defaults():
 @app.route("/api/scan")
 def api_scan():
     found = ble.discover(timeout=6.0)
-    reason = _scan_state()["reason"]
-    return jsonify({"ok": True, "found": found, "reason": reason})
+    state = _scan_state()
+    if not state.get("error"):
+        # WS-736: 「重新扫描」就是用户主动重新发现设备，也是回收硬上限之后那条
+        # 保底行的时机；扫描本身失败（适配器关着）时不清，否则界面会平白丢掉
+        # 一台还在桌上的设备。
+        clear_retained_offline_rows()
+    return jsonify({"ok": True, "found": found, "reason": state["reason"]})
 
 
 @app.route("/api/config/<dev_id>", methods=["GET", "POST"])
@@ -5905,7 +6097,15 @@ def api_device_action(dev_id, action):
     if action == "reboot":
         return jsonify(send(dev_id, "CMD:REBOOT"))
     if action == "portal":
-        return jsonify(send(dev_id, "CMD:BOOT_CFG"))
+        result = send(dev_id, "CMD:BOOT_CFG")
+        # WS-732: 只有命令真的发出去了才记「预期离线」。没发出去的（链路已断）
+        # 仍走原来的「未发送」失败提示，绝不能让界面停在「配网中」。
+        if result.get("sent"):
+            mark_expected_offline(dev_id)
+            return jsonify(dict(result, expected_offline="portal",
+                                expected_offline_age=0.0,
+                                expected_offline_soft=False))
+        return jsonify(result)
     if action == "refresh":
         # WS-409: the firmware/bond info is refreshed as before, but the
         # config read-back is *awaited* — the answer carries the device's

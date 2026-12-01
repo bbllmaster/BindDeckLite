@@ -132,6 +132,7 @@ function loadApp() {
   run("reconnect_sync.js");
   run("cfg_status.js");
   run("keys.js");
+  run("portal_state.js");
 
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8")
     // app.js 末尾会自启 init()；桩里没有后端，请求必然失败。吞掉这个

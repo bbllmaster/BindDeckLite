@@ -159,6 +159,8 @@ export function loadApp(opts = {}) {
   run("reconnect_sync.js");
   run("cfg_status.js");
   run("keys.js");
+  // WS-732：app.js 顶栏 / 侧栏 / 按钮门控都读它，和 index.html 的脚本集合一致。
+  run("portal_state.js");
 
   // 只暴露用例要用的入口：仍然是生产函数本体，不是复制品。
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");

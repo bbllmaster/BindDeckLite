@@ -144,6 +144,7 @@ function loadApp() {
   run("keys.js");
 
   // app.js 的顶层绑定是词法作用域，追加一段把它暴露出来（不改生产代码）。
+  run("portal_state.js");
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");
   vm.runInContext(appSrc + `
 globalThis.__host = {

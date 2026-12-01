@@ -188,6 +188,7 @@ async function loadApp() {
   // WS-641：编码器自检的计数口径（app.js 的 renderEncoderSelfCheck 依赖它）。
   run("encoder_stats.js");
 
+  run("portal_state.js");
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");
   vm.runInContext(appSrc + `
 globalThis.__host = {
