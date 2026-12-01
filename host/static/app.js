@@ -958,34 +958,14 @@ async function pollStatus() {
     // WS-707：休眠按钮的第一条门控就是「已连接」，断开后必须立刻置灰，
     // 不能沿用上一次的可用态。
     renderSleepNow();
+    // WS-732：配网期间设备必然显示「未连接」，但这几颗按钮的置灰理由是配网，
+    // 不是「设备坏了」——统一写一条 title，避免用户去查供电。
+    renderPortalNote();
+    applyPortalLock();
     // 连接状态变化时重绘卡片：断开后必须出现「已断开，非实时」。
     if (state.selected && wasConnected !== nowConnected) renderSysinfo();
     const connected = state.devices.filter((d) => d.connected).length;
-    if (sel) {
-      $("#statusDot").className = "dot " + (sel.connected ? "ok" : "warn");
-      $("#statusText").textContent = sel.connected ? t("ui.connected") : t("ui.disconnected");
-    } else {
-      $("#statusDot").className = "dot bad";
-      $("#statusText").textContent = t("ui.no_devices");
-    }
-    // 副标题按优先级说明「为什么连不上」（蓝牙不可用 > 单设备失败
-    // 原因 > 扫描结论），而不是一律显示「请给设备上电」。
-    let sub;
-    if (s.ble_ok === false) {
-      sub = t("ui.ble_unavailable_short", { reason: s.ble_error || t("ui.unknown_reason") });
-    } else if (sel && !sel.connected && sel.last_error) {
-      sub = t("ui.not_connected_reason", { reason: sel.last_error.text });
-    } else if (!sel) {
-      sub = scanDiagSub(state.scan)
-        || (state.preview ? t("ui.show_defaults_preview") : t("ui.power_on_device"));
-    } else {
-      const fw = sel.fw && sel.fw.version
-        ? t("ui.fw_chip_line", { version: sel.fw.version, chip: sel.fw.chip || "" })
-        : t("ui.waiting_device_info");
-      sub = `${sel.name} · ${fw}`;
-    }
-    $("#statusSub").textContent = sub;
-    $("#statusSub").title = sub;
+    renderTopbar(sel, s || {});
     highlightKeys(s.last_press || {});
     applyRunningState();
     applyEncoderRunningState();
@@ -1002,6 +982,49 @@ async function pollStatus() {
     $("#statusSub").textContent = String(e.message || e);
     $("#statusSub").title = String(e.message || e);
   }
+}
+
+/**
+ * 顶栏三件套：状态圆点、主文案、副文案（WS-732 从 pollStatus 里提出来）。
+ *
+ * 判定顺序即优先级：配网中 > 蓝牙不可用 > 单设备失败原因 > 扫描结论。配网中
+ * 排最前，因为那台设备根本没有「连不上」这回事——是我们让它离线的；显示
+ * 「未发现设备 / 请给设备上电」会把人引向错误的排查方向。
+ *
+ * @param {object|null} sel 当前选中的设备（`/api/status` 的 devices 之一）
+ * @param {object} s        `/api/status` 的原始响应
+ */
+function renderTopbar(sel, s) {
+  const portal = sel ? window.PortalState.topbar(sel) : null;
+  if (portal) {
+    $("#statusDot").className = portal.dot;
+    $("#statusText").textContent = portal.text;
+  } else if (sel) {
+    $("#statusDot").className = "dot " + (sel.connected ? "ok" : "warn");
+    $("#statusText").textContent = sel.connected ? t("ui.connected") : t("ui.disconnected");
+  } else {
+    $("#statusDot").className = "dot bad";
+    $("#statusText").textContent = t("ui.no_devices");
+  }
+
+  let sub;
+  if (portal) {
+    sub = portal.sub;
+  } else if (s.ble_ok === false) {
+    sub = t("ui.ble_unavailable_short", { reason: s.ble_error || t("ui.unknown_reason") });
+  } else if (sel && !sel.connected && sel.last_error) {
+    sub = t("ui.not_connected_reason", { reason: sel.last_error.text });
+  } else if (!sel) {
+    sub = scanDiagSub(state.scan)
+      || (state.preview ? t("ui.show_defaults_preview") : t("ui.power_on_device"));
+  } else {
+    const fw = sel.fw && sel.fw.version
+      ? t("ui.fw_chip_line", { version: sel.fw.version, chip: sel.fw.chip || "" })
+      : t("ui.waiting_device_info");
+    sub = `${sel.name} · ${fw}`;
+  }
+  $("#statusSub").textContent = sub;
+  $("#statusSub").title = sub;
 }
 
 /**
@@ -1070,8 +1093,13 @@ function renderDevices() {
     li.setAttribute("aria-selected", active ? "true" : "false");
 
     // 未连接且已知失败原因时，用原因摘要代替地址，圆点变琥珀色。
+    // WS-732：配网中的设备另有一支——琥珀点 + 「配网中 · 热点 …」，不落进
+    // 「未连接 / 连接失败」的灰文案，否则用户会去查供电。
+    const portalSub = window.PortalState.rowText(d);
     const reason = !d.connected && d.last_error ? d.last_error.text : "";
-    const dotClass = "dot" + (d.connected ? " ok" : (reason ? " warn" : ""));
+    const dotClass = portalSub
+      ? "dot portal"
+      : "dot" + (d.connected ? " ok" : (reason ? " warn" : ""));
     if (li._dot.className !== dotClass) li._dot.className = dotClass;
 
     const name = d.name || d.dev_id || "BindDeckLite";
@@ -1080,7 +1108,9 @@ function renderDevices() {
     if (li._name.title !== name) li._name.title = name;
     const label = t("ui.device_with_state", {
       name,
-      state: d.connected ? t("ui.connected") : t("ui.disconnected"),
+      state: portalSub
+        ? t("ui.portal_topbar")
+        : d.connected ? t("ui.connected") : t("ui.disconnected"),
     });
     if (li.getAttribute("aria-label") !== label) li.setAttribute("aria-label", label);
 
@@ -1093,9 +1123,9 @@ function renderDevices() {
       reason,
       lastPress: state.lastPress,
     });
-    const sub = view.text;
+    const sub = portalSub || view.text;
     if (li._sub.textContent !== sub) li._sub.textContent = sub;
-    const subClass = view.hit ? "dev-hit-sub" : reason ? "reason" : "";
+    const subClass = portalSub ? "portal" : view.hit ? "dev-hit-sub" : reason ? "reason" : "";
     if (li._sub.className !== subClass) li._sub.className = subClass;
     // 地址同样可能被截断，悬停提示用全文（命中时与副标题同步成编号）。
     if (li._sub.title !== sub) li._sub.title = sub;
@@ -2822,6 +2852,11 @@ function sleepNowGate() {
   if (!state.selected || !state.cfg) {
     return { ok: false, reason: "ui.sleep_gate_offline" };
   }
+  // WS-732：配网中设备收不到 CMD:SLEEPNOW。这一条排在「未连接」之前，原因
+  // 才说得准（设备不是没上电，是在配网）。
+  if (portalBlocked(state.selected)) {
+    return { ok: false, reason: "ui.portal_action_title" };
+  }
   if (!state.selectedConnected) return { ok: false, reason: "ui.sleep_gate_offline" };
   if (otaBusy()) return { ok: false, reason: "ui.locked_ota" };
   const version = ((state.cfg.fw || {}).version) || "";
@@ -3124,6 +3159,11 @@ async function applyConfig() {
     toast(t("ui.locked_ota"), "bad");
     return;
   }
+  if (portalBlocked()) {
+    // WS-732：配网中一条 CFG: 都发不出去，先别把「待下发」清掉。
+    toast(t("ui.portal_action_title"), "bad");
+    return;
+  }
   if (!state.selected) {
     toast(t("ui.no_device_preview"), "bad");
     return;
@@ -3361,6 +3401,11 @@ async function readDeviceConfig(devId) {
   if (!devId) return null;
   if (otaBusy()) {
     toast(t("ui.cmd_locked_ota"), "bad");
+    return null;
+  }
+  if (portalBlocked(devId)) {
+    // WS-732：配网中读回来的只会是超时，不要用它覆盖本机存档。
+    toast(t("ui.portal_action_title"), "bad");
     return null;
   }
   if (state.dirty) {
@@ -4743,6 +4788,11 @@ async function init() {
       toast(t("ui.cmd_locked_ota"), "bad");
       return;
     }
+    // WS-732：按钮已置灰，这里再判一次，兜底键盘触发 / 状态刚变的那一拍。
+    if (portalBlocked(state.selected)) {
+      toast(t("ui.portal_action_title"), "bad");
+      return;
+    }
     if (confirmText && !window.confirm(confirmText)) return;
     try {
       const r = await api(`/api/device/${encodeURIComponent(state.selected)}/${act}`, { method: "POST" });
@@ -5201,6 +5251,58 @@ function applyOtaLock() {
   // 点亮一个门控不过的按钮。按当前事实重算一次，OTA 期间也一样置灰（门控里
   // 也判 otaBusy()）。
   renderSleepNow();
+  // WS-732：同上——OTA 结束不能顺手点亮「配网中」那颗按钮。
+  applyPortalLock();
+}
+
+/* WS-732: 配网中的按钮门控。
+ *
+ * 设备进了配网模式就收不到任何 CFG:/CMD:，这几颗按钮点下去只会得到一条
+ * 「未发送」。与其让用户以为设备坏了，不如置灰并写清原因。设备回来后记录被
+ * 清除，下一次轮询自动恢复可点。
+ *
+ * 置灰集合只列这台设备上的动作；「从设备读取」等入口自己还会判连接状态，
+ * 这里不重复实现，只补一条统一的 title。
+ */
+const PORTAL_BUTTONS = ["btnApply", "btnPing", "btnRefresh", "btnPortal", "btnReboot"];
+
+/** 这台设备现在是否在配网中（供按钮门控与点击前的兜底判断共用）。 */
+function portalBlocked(devId) {
+  const id = devId === undefined ? state.selected : devId;
+  const dev = state.devices.find((d) => d.dev_id === id) || null;
+  return window.PortalState.blocksActions(dev);
+}
+
+/** 按配网状态更新按钮的可用态与 title；OTA 锁优先，绝不替它解锁。 */
+function applyPortalLock() {
+  const dev = state.devices.find((d) => d.dev_id === state.selected) || null;
+  const on = window.PortalState.blocksActions(dev);
+  const title = window.PortalState.actionTitle(dev);
+  PORTAL_BUTTONS.forEach((id) => {
+    const el = $("#" + id);
+    if (!el) return;
+    if (on) {
+      el.disabled = true;
+      el.title = title || "";
+    } else {
+      // 没有 title 的按钮保持原样：不要在这里写空 title 属性。
+      if (el.title) el.title = "";
+      if (!otaBusy()) el.disabled = false;
+    }
+  });
+  // 「现在休眠」的门控自己判 otaBusy / 未连接 / 版本，配网时补一条更准确的
+  // 原因（见 sleepNowGate），并且 OTA 结束后同样要重算。
+  renderSleepNow();
+}
+
+/** 按键页标题下的一行提示：配网中看到的是上次存档。 */
+function renderPortalNote() {
+  const el = $("#keysPortalNote");
+  if (!el) return;
+  const dev = state.devices.find((d) => d.dev_id === state.selected) || null;
+  const text = window.PortalState.keysNote(dev);
+  el.textContent = text;
+  el.hidden = !text;
 }
 
 async function pollOta() {

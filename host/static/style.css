@@ -405,6 +405,10 @@ code { background: #0d1119; border: 1px solid var(--line); padding: 1px var(--sp
 .dot.bad { background: var(--danger); box-shadow: 0 0 10px rgba(255, 107, 107, 0.5); }
 /* 侧栏条目里的失败状态点：同样用琥珀色，但光晕比顶栏收敛（列表里点很多） */
 .device .dot.warn { box-shadow: 0 0 6px rgba(245, 181, 68, 0.45); }
+/* WS-732：配网中的设备是「我们让它离线」，不是连接失败——同一档琥珀色，
+   语义单列一个类，方便以后单独调整（例如加呼吸效果）而不影响失败态。 */
+.dot.portal { background: var(--warn); box-shadow: 0 0 10px rgba(245, 181, 68, 0.5); }
+.device .dot.portal { box-shadow: 0 0 6px rgba(245, 181, 68, 0.45); }
 
 /* ---------- switch ---------- */
 /* 视觉上隐藏 checkbox，但保留在 Tab 序列里（Space 原生切换），
@@ -578,6 +582,8 @@ textarea:focus-visible {
 /* WS-637：命中时副标题（「按键 N / 输入 N」）用强调色，与描边同一信号。
    带上 .dev-main small 前缀，否则压不过上面 .dev-main small 的 --muted。 */
 .dev-main small.dev-hit-sub { color: var(--accent); }
+/* WS-732：侧栏行副标题换成「配网中 · 热点 …」时用琥珀色，与圆点同信号。 */
+.dev-main small.portal { color: var(--warn); }
 .device-empty { color: var(--muted); font-size: var(--fs-sm); padding: var(--sp-3); }
 .device-empty b { display: block; color: var(--text); margin-bottom: var(--sp-2); }
 .device-empty span { display: block; line-height: 1.8; }
@@ -638,6 +644,13 @@ textarea:focus-visible {
 .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-6); margin-bottom: var(--sp-6); }
 .panel-head h2 { font-size: var(--fs-section); margin-bottom: var(--sp-2); }
 .panel-head p { color: var(--muted); font-size: var(--fs-sm); line-height: 1.6; }
+/* WS-732：配网期间按键页顶部的一行提示（琥珀色，与顶栏 / 侧栏同一信号）。
+   行高固定，出现 / 消失只动一条提示行，不改变按键列表的布局节奏。 */
+.portal-note {
+  margin: calc(-1 * var(--sp-4)) 0 var(--sp-4);
+  color: var(--warn); font-size: var(--fs-sm); line-height: 1.6;
+}
+.portal-note[hidden] { display: none; }
 .hint { color: var(--muted); font-size: var(--fs-cap); border: 1px solid var(--line); padding: var(--sp-1) var(--sp-3); border-radius: var(--r-pill); white-space: nowrap; }
 
 /* ---------- keys：键位列表 + 常驻检查器（WS-585） ----------

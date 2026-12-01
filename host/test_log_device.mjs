@@ -253,6 +253,7 @@ function loadApp(registry) {
   run("reconnect_sync.js");
   run("keys.js");
 
+  run("portal_state.js");
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");
   vm.runInContext(appSrc + `
 globalThis.__host = { state, syncLogDeviceUi, logRowMatches, logFilterActive };

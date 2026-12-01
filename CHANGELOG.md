@@ -1,6 +1,20 @@
 # Changelog
 
 
+## 上位机：配网期间保留设备行并显示「配网中」，不再 90 秒后变成「未发现设备 / 请给设备上电」 — 2026-12-01（WS-732）
+
+点「进入配网模式」后设备主动断 BLE 并停止广播，默认 5 分钟、最长 30 分钟；而 `ble_link.STALE_AFTER` 只有 90 秒。链路一被回收，`device_list()` 就不再返回这台设备，侧栏进入「未发现 BindDeckLite 设备」空态、顶栏写「未发现设备」、主区域切回默认配置预览——设备就在桌上、热点还开着，用户却被引导去查供电和重扫描。
+
+- 新增内存态「期望离线」记录：`CMD:BOOT_CFG` 发送成功（`sent:true`）时按 `dev_id` 记 `{since, soft_until=+5min, hard_until=+30min}`；`CMD:REBOOT` / `CMD:CLEARBOND` / `CMD:SLEEPNOW` 都不记，`sent:false` 也不记。记录不写 `config.json`，重启上位机即丢。
+- `device_list()` 在记录有效期内即便链路已被回收也补一行：`connected:false` + `expected_offline:"portal"`，名字与固件信息取本机存档（不是 host 默认值）。命令发出后 3 秒内链路可能还连着，这段时间同样按「配网中」上报，顶栏不会先闪一下「已连接」；3 秒后仍连着说明那条命令没生效，记录当场作废。
+- 30 分钟硬上限由读取端统一执行：`expected_offline_entry()` 到点即删，`/api/status`、BLE 回收守卫、看门狗看到的是同一个答案，界面自动回落成普通「未连接」，不会永久停在「配网中」。
+- `ble_link` 新增注入式 `offline_guard`：`_prune_stale()` 不再按 90 秒回收预期离线的链路，地址「找不到」也不再累计 `MAX_NOT_FOUND`；记录过期后下一次 prune 立刻恢复原行为（连缓存地址一起清掉）。
+- 前端（`static/portal_state.js` + `app.js`）：顶栏「配网中 / 热点 BindDeckLite-XXXX · 通常 5 分钟内自动恢复」，超过 5 分钟改「（可能已在手机延长）」；侧栏行保留、琥珀圆点、副标题「配网中 · 热点 …」；按键页标题下加「配网中 · 显示的是上次存档，退出配网后可应用」；「应用配置 / Ping / 读取设备配置 / 重启 / 进入配网 / 现在休眠」统一置灰并带同一句 title。已连接优先，记录在重连的那一刻失效。
+- 日志与通知：配网引起的断开沿用 WS-702 的「（本站操作触发）」且不弹托盘通知；重连只写一行「已从配网模式恢复」，不再补一条同义的「已重新连接」。
+- 协议 / 固件 / 配网页无改动；`/api/status` 的设备对象只追加 `expected_offline` / `expected_offline_age` / `expected_offline_soft` 三个字段，旧前端忽略即可。
+- **回归**：`cd host && python -m pytest test_portal_state.py -q`、`cd host && node --test test_portal_state.mjs`。
+
+
 ## 固件 1.3.15 / 上位机：设备页「现在休眠…」，30 秒内验证唤醒键 — 2026-11-28（WS-707）
 
 自动休眠永远等不到：`isConnected()` 统计的是任意 central 的连接数，电脑蓝牙一直连着，`g_lastActivity` 每轮都被刷新。想验证「这几颗键真能叫醒它」只能关蓝牙、等 1–120 分钟再按键，期间界面一片空白；引脚接错也要等某次关机才暴露，现场看起来就是「变砖」。

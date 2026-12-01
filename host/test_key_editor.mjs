@@ -191,6 +191,7 @@ async function loadApp() {
   });
   registry["#keyDrawerBackdrop"][0].hidden = true;
 
+  run("portal_state.js");
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");
   vm.runInContext(appSrc + `
 globalThis.__host = {

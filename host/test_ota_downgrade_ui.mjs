@@ -230,6 +230,7 @@ async function loadApp() {
   run("cfg_status.js");
   run("ota_compat.js");                 // 与 index.html 同一份脚本、同一顺序
   run("keys.js");
+  run("portal_state.js");
 
   vm.runInContext(readFileSync(new URL("app.js", STATIC_DIR), "utf8") + `
 globalThis.__host = {

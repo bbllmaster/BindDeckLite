@@ -101,6 +101,9 @@
         </div>
         <span class="hint" id="keyHint" data-i18n="ui.input_count_10">共 10 个输入</span>
       </div>
+      <!-- WS-732：配网期间这里显示的是本机存档，不是设备当前值。文案由
+           static/portal_state.js 判定，没有配网记录时整行隐藏。 -->
+      <p class="portal-note" id="keysPortalNote" role="status" hidden></p>
       <!-- WS-585：≥1280px 是「键位列表 + 常驻检查器」，两者同屏；窄屏列表变 2 列卡，
            同一个 #keyDrawer 收成浮层抽屉 —— 只有一套 DOM，所以不会出现两处内容同时可见。
            顶部的「上位机动作」状态行移进检查器：它只影响动作编辑，不影响 HID 键码。 -->
@@ -762,6 +765,7 @@
 <script src="/static/reconnect_sync.js"></script>
 <script src="/static/cfg_status.js"></script>
 <script src="/static/device_row.js"></script>
+<script src="/static/portal_state.js"></script>
 <script src="/static/encoder_stats.js"></script>
 <script src="/static/actions_io_preview.js"></script>
 <script src="/static/ota_compat.js"></script>

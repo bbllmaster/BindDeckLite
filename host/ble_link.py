@@ -286,10 +286,15 @@ class BleLinkManager:
     correctly across multiple decks.
     """
 
-    def __init__(self, on_line=None, cache_path=None, on_diag=None):
+    def __init__(self, on_line=None, cache_path=None, on_diag=None,
+                 offline_guard=None):
         self._on_line = on_line
         self._on_diag = on_diag
         self._cache_path = cache_path
+        # WS-732: ``offline_guard(dev_id) -> bool`` 由上层注入，回答「这台设备
+        # 现在是我主动让它离线吗」（例如已点「进入配网模式」）。传输层不问原因，
+        # 只知道这类设备在它自己回来之前不能按 90 秒无人认领回收掉。
+        self._offline_guard = offline_guard
         self._links = {}            # address -> BleLink
         self._links_by_dev = {}     # dev_id  -> BleLink
         self._known = {}            # address -> {"dev_id","name"} (cache + scan)
@@ -406,12 +411,33 @@ class BleLinkManager:
             self._prune_stale()
             await asyncio.sleep(DISCOVER_INTERVAL)
 
+    def _expected_offline(self, link) -> bool:
+        """这台设备是否处于「预期离线」窗口（WS-732）。
+
+        A deck in config mode stops advertising for minutes — far longer than
+        ``STALE_AFTER`` — and every reconnect attempt fails with "not found".
+        Pruning it there would also drop its cached address and its link, so
+        the host could not tell 「配网中」 from 「请给设备上电」 any more. The
+        guard is injected by the app, which owns the time limits; a guard that
+        raises is treated as "not expected" so a bug there can never keep a
+        dead deck alive forever.
+        """
+        if self._offline_guard is None or not link.dev_id:
+            return False
+        try:
+            return bool(self._offline_guard(link.dev_id))
+        except Exception as e:  # noqa: BLE001
+            print("[ble] offline guard error:", e)
+            return False
+
     def _prune_stale(self):
         """Abandon links that have neither been seen nor connected for a while.
 
         Without this a deck that moved to a new address (re-pair / merged flash)
         leaves its old session reconnecting forever, and the two links fight
-        over the same radio."""
+        over the same radio. A deck the app marked as *expected* offline is
+        kept (WS-732) until the app clears that mark.
+        """
         now = time.monotonic()
         with self._lock:
             links = list(self._links.values())
@@ -419,6 +445,8 @@ class BleLinkManager:
             if link.connected:
                 link.touch()
             elif not link.stopped and now - link.last_seen > STALE_AFTER:
+                if self._expected_offline(link):
+                    continue
                 self._drop_link(link, f"not seen or connected for {int(STALE_AFTER)}s")
 
     # ---- discovery --------------------------------------------------------
@@ -700,13 +728,20 @@ class BleLinkManager:
                 print(f"[ble {tag}] session error:", type(e).__name__, e)
                 self._note_link_error(link, e)
                 if type(e).__name__ == "BleakDeviceNotFoundError":
-                    link._not_found += 1
-                    if link._not_found >= MAX_NOT_FOUND:
-                        # This cached address no longer resolves (stale cache /
-                        # deck advertising under another address). Stop
-                        # retrying; a scan will re-add it if it advertises.
-                        self._drop_link(link, f"address not found {MAX_NOT_FOUND}x")
-                        return
+                    if self._expected_offline(link):
+                        # WS-732: 配网期间设备本来就不广播，地址「找不到」是
+                        # 预期结果。在这里丢掉链路会连缓存地址一起删掉，退出
+                        # 配网后只能等很久以后的全量扫描才发现它。不计数即可
+                        # —— 落到下面的退避 sleep，按 3 s 一轮继续等它回来。
+                        link._not_found = 0
+                    else:
+                        link._not_found += 1
+                        if link._not_found >= MAX_NOT_FOUND:
+                            # This cached address no longer resolves (stale cache /
+                            # deck advertising under another address). Stop
+                            # retrying; a scan will re-add it if it advertises.
+                            self._drop_link(link, f"address not found {MAX_NOT_FOUND}x")
+                            return
                 else:
                     link._not_found = 0
                     link._failures += 1

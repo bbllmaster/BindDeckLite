@@ -174,6 +174,7 @@ function loadApp(fetchImpl) {
   run("keys.js");
 
   // app.js 的函数是词法作用域：追加一段把需要断言的入口暴露出来（不改生产代码）。
+  run("portal_state.js");
   const appSrc = readFileSync(new URL("app.js", STATIC_DIR), "utf8");
   vm.runInContext(appSrc + `
 globalThis.__upd = {
