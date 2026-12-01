@@ -573,11 +573,17 @@ class BleLinkManager:
         the same data the device list exposes. The log is de-duplicated by
         ``(dev_id, text)``: the same device failing the same way again does
         not add another line, only a *changed* reason or a recovery does.
+
+        WS-736: 配网窗口内不写这条 **error** 日志。设备本来就不广播，顶栏正
+        说着「配网中」，日志却叫用户去查供电，两个信号打架。``link.last_error``
+        照旧保留——退出配网后的「已从配网模式恢复」要靠它才触发。
         """
         text = conn_reason(err)
         prev = link.last_error
         link.last_error = {"at": time.time(), "kind": type(err).__name__, "text": text}
         if prev is None or prev.get("text") != text:
+            if self._expected_offline(link):
+                return
             self._emit_diag(link.dev_id, text, "error")
 
     def _note_link_connected(self, link):

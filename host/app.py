@@ -2021,6 +2021,11 @@ PORTAL_HARD_SECONDS = 1800.0    # 超过它回落成普通「未连接」
 PORTAL_TRANSITION_SECONDS = 3.0
 # dev_id -> {"kind": "portal", "since", "soft_until", "hard_until"}
 _expected_offline = {}
+# dev_id -> {"since", "expired_at", "address"} —— 硬上限之后**仍然保留的那一行**（WS-736）。
+# 硬上限只结束「配网中」判定，不结束这一行：设备还在桌上，只是不再算配网中，
+# 界面该显示普通「未连接」而不是「未发现设备 / 请给设备上电」。这一行一直留到
+# 设备重连，或用户点「重新扫描」重新发现设备为止（与父任务 WS-732 验收一致）。
+_offline_rows = {}
 
 
 def mark_expected_offline(dev_id: str, kind: str = "portal", now=None) -> dict:
@@ -2029,14 +2034,28 @@ def mark_expected_offline(dev_id: str, kind: str = "portal", now=None) -> dict:
     Called only after the command really was written (``sent:true``); a deck
     that never got the line stays in the ordinary "not connected" flow.  A
     second portal request restarts both windows instead of stacking them.
+
+    WS-736: 顺手记下此刻的 BLE 地址。链路被回收后设备本来就查不到地址了，
+    硬上限之后那条「未连接」行的副标题还得有东西可写（否则只剩一个名字）。
     """
     now = time.time() if now is None else now
+    address = ""
+    try:
+        for dev in ble.devices():
+            if dev.get("dev_id") == (dev_id or ""):
+                address = dev.get("address") or ""
+                break
+    except Exception as e:  # noqa: BLE001 - BLE 不可用时只丢地址，不丢状态
+        print("[app] portal address:", e)
     rec = {"kind": kind,
            "since": now,
            "soft_until": now + PORTAL_SOFT_SECONDS,
-           "hard_until": now + PORTAL_HARD_SECONDS}
+           "hard_until": now + PORTAL_HARD_SECONDS,
+           "address": address}
     with _lock:
         _expected_offline[dev_id or ""] = rec
+        # 新的一次配网作废旧的那条保底行：同一台设备只有一行。
+        _offline_rows.pop(dev_id or "", None)
     return dict(rec)
 
 
@@ -2047,6 +2066,11 @@ def expected_offline_entry(dev_id: str, now=None):
     reader (status endpoint, BLE prune guard, watchdog) sees the same answer:
     once ``hard_until`` has passed the record is gone and the deck falls back
     to the ordinary "未连接" state.
+
+    WS-736: 回落指的是**判定**回落，不是把设备行删掉。记录出窗时移进
+    ``_offline_rows``，``device_list()`` 继续给这台设备一行 ``connected:false``
+    + ``expected_offline:null``；``offline_guard`` 从这里读，所以 BLE 链路的
+    回收、按钮门控、「重新扫描」都在同一刻恢复。
     """
     now = time.time() if now is None else now
     with _lock:
@@ -2055,8 +2079,27 @@ def expected_offline_entry(dev_id: str, now=None):
             return None
         if now >= rec["hard_until"]:
             _expected_offline.pop(dev_id or "", None)
+            _offline_rows[dev_id or ""] = {"since": rec["since"],
+                                           "expired_at": rec["hard_until"],
+                                           "address": rec.get("address", "")}
             return None
         return dict(rec)
+
+
+def drop_retained_offline_row(dev_id: str):
+    """The deck is back (reconnected): its row comes from BLE again."""
+    with _lock:
+        return _offline_rows.pop(dev_id or "", None)
+
+
+def clear_retained_offline_rows():
+    """「重新扫描」= 用户主动重新发现设备：硬上限之后的保底行就此回收。
+
+    正在配网（未到硬上限）的记录不受影响——那条记录由 ``_expected_offline``
+    单独持有，所以父任务验收的「配网期间重新扫描只补充其他设备」仍然成立。
+    """
+    with _lock:
+        _offline_rows.clear()
 
 
 def expected_offline_active(dev_id: str) -> bool:
@@ -2892,8 +2935,21 @@ def device_list():
         expected[dev_id] = rec
         if dev_id in known:
             continue
-        known[dev_id] = {"dev_id": dev_id, "name": "", "address": "",
+        known[dev_id] = {"dev_id": dev_id, "name": "", "address": rec.get("address", ""),
                          "connected": False, "last_error": None}
+    # WS-736: 硬上限之后这一行还得在。它不再是「配网中」（那张记录上面已经
+    # 清掉，``offline_guard`` 也是 False），只是一台普通的「未连接」设备，
+    # 配置取本机存档；直到设备重连（这里丢掉保底标记，行交回 BLE）或用户点
+    # 「重新扫描」（``/api/scan`` 清空整张表）为止。
+    with _lock:
+        retained = {k: dict(v) for k, v in _offline_rows.items()}
+    for dev_id, retained_row in retained.items():
+        if known.get(dev_id, {}).get("connected"):
+            drop_retained_offline_row(dev_id)
+            continue
+        known.setdefault(dev_id, {"dev_id": dev_id, "name": "",
+                                  "address": retained_row.get("address", ""),
+                                  "connected": False, "last_error": None})
 
     out = []
     for dev_id, info in known.items():
@@ -5743,8 +5799,13 @@ def api_defaults():
 @app.route("/api/scan")
 def api_scan():
     found = ble.discover(timeout=6.0)
-    reason = _scan_state()["reason"]
-    return jsonify({"ok": True, "found": found, "reason": reason})
+    state = _scan_state()
+    if not state.get("error"):
+        # WS-736: 「重新扫描」就是用户主动重新发现设备，也是回收硬上限之后那条
+        # 保底行的时机；扫描本身失败（适配器关着）时不清，否则界面会平白丢掉
+        # 一台还在桌上的设备。
+        clear_retained_offline_rows()
+    return jsonify({"ok": True, "found": found, "reason": state["reason"]})
 
 
 @app.route("/api/config/<dev_id>", methods=["GET", "POST"])

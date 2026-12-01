@@ -274,9 +274,11 @@ test("满 5 分钟：副文案改成「可能已在手机延长」，行与按�
   assert.equal(btn(registry, "btnApply").disabled, true);
 });
 
-test("满 30 分钟：回落成普通「未连接」，重新扫描可用（按钮恢复）", async () => {
+test("满 30 分钟：回落成普通「未连接」，行保留、重新扫描可用（按钮恢复）", async () => {
   const { host, registry } = await loadApp();
-  // 后端会在硬上限处删掉记录；这里模拟一条还没被清掉的旧响应。
+  // WS-736：后端在硬上限处只清 expected_offline，设备行继续保留。这里额外
+  // 模拟一条还没刷新的旧响应（记录字段还在、age 已到硬上限），确认界面自己
+  // 也不会把「配网中」钉住。
   const dev = prime(host, portalDev({
     expected_offline_age: PortalState.HARD_SECONDS,
     expected_offline_soft: true,
