@@ -55,11 +55,20 @@
     return Array.isArray(union) ? union.length >= 2 : false;
   }
 
-  /** 设备显示名：优先设备列表里的 name，找不到（已离线 / 未发现）用原始 dev。 */
+  /**
+   * 设备显示名：别名优先，其次设备列表里的 BLE 名，找不到（已离线 / 未发现）
+   * 用原始 dev。
+   *
+   * WS-740：`alias` 是 `/api/status` 的 additive 字段，旧后端没有它时
+   * `alias` 为空串，行为与改动前一致；纯空白的别名（手改过的旧存档）当作
+   * 没设，与后端 trim 规则相同。
+   */
   function deviceDisplayName(dev, devices) {
     if (!dev) return "";
     const hit = (devices || []).find((d) => d && d.dev_id === dev);
-    return (hit && hit.name) || dev;
+    if (!hit) return dev;
+    const alias = typeof hit.alias === "string" ? hit.alias.trim() : "";
+    return alias || hit.name || dev;
   }
 
   /**

@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 上位机：设备别名，侧栏 / 顶栏 / 日志 / OTA 一起对上 — 2026-12-03（WS-740）
+
+两台设备同时连接时，侧栏只差末尾 4 位十六进制；设备页改引脚、OTA 确认目标时极易认错——改错一台的引脚表，另一台会全部按键失效。设备广播名 `BindDeckLite-XXXX` 由固件生成、不可改，本机存档里的 `name` 又每次被 BLE 名覆盖，所以此前没有任何「固定叫法」。
+
+- 设备页 hero 的名称旁多了一支铅笔：点开原地变输入框（≤24 个 Unicode 字符，中文 / emoji / 空格都算 1），Enter 或「保存」提交、Esc 或「取消」退出；IME 组词中的 Enter 交给输入法不提交，打开时自动聚焦并全选，保存中两个按钮禁用。留空 = 回到默认名，失败保留输入并写明原因。
+- 新增 `POST /api/device/<id>/alias`：trim 后写 `config.json` 的 `devices.<id>.alias`，空串**删键**；超过 24 字符 400、写盘失败 500，两种失败都不改存档。`device_cfg()` 合并时 `name` 仍每次刷新为 BLE 名，**不覆盖** `alias`。
+- `/api/status` 设备对象追加 `alias`（additive，旧前端忽略即可）；`/api/config` 原样带出。改名成功后前端本地先回填，侧栏、顶栏副文案、hero、日志标签 / 筛选 / 单行复制、OTA 确认页、「目标设备」与固件更新弹窗立即换名，不等 1.2 秒轮询。
+- 显示名统一为 `alias || name`（`app.js` 的 `devDisplayName()` 与 `log_device.js` 的 `deviceDisplayName()` 同一规则）。别名生效时设备页副行改成以 BLE 名开头（`BindDeckLite-A1B2 · ESP32 · v1.3.15`），侧栏副标题仍是地址；排版不重排、不丢 WS-637 的按压回显。
+- 服务端断连 / 重连日志与托盘通知正文用 `alias or name`。别名只存本机：离线、配网中照常显示与编辑，换电脑 / 重装 / 恢复出厂回落到 BLE 名；不写固件、不改协议、不进动作备份（`source.name` 仍是 BLE 名）。同名允许，地址仍可区分。
+- 旧 `config.json` 没有 `alias` 时只在内存按空处理，文件字节不变；i18n 中英各补 11 条。
+- **回归**：`cd host && python -m pytest test_device_alias.py -q`、`cd host && node --test test_device_alias.mjs`。
+
+
 ## 上位机：配网期间保留设备行并显示「配网中」，不再 90 秒后变成「未发现设备 / 请给设备上电」 — 2026-12-01（WS-732）
 
 点「进入配网模式」后设备主动断 BLE 并停止广播，默认 5 分钟、最长 30 分钟；而 `ble_link.STALE_AFTER` 只有 90 秒。链路一被回收，`device_list()` 就不再返回这台设备，侧栏进入「未发现 BindDeckLite 设备」空态、顶栏写「未发现设备」、主区域切回默认配置预览——设备就在桌上、热点还开着，用户却被引导去查供电和重扫描。

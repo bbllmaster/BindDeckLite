@@ -115,6 +115,8 @@ const state = {
   running: {},         // dev_id -> {"<idx>": 已运行秒数}，来源 /api/status
   stopping: {},        // dev_id -> {"<idx>": true}，已发出停止请求、等状态确认
   scan: null,          // 最近一次扫描的结论，来源 /api/status
+  // WS-740：最近一次 /api/status 原始响应，改名后重算顶栏副文案用。
+  lastStatus: null,
   // WS-637：dev_id -> {index, age}，最近一次输入，来源 /api/status 的 last_press。
   // 侧栏行据此短暂显示「按键 N / 输入 N」；旧后端没有这个字段时是空对象。
   lastPress: {},
@@ -869,16 +871,31 @@ function toast(msg, kind = "") {
 
 /* ---------------- devices ---------------- */
 
+/**
+ * WS-740：设备显示名 = 别名优先，其次 BLE 名，最后 dev_id。
+ *
+ * `/api/status` 的 `alias` 是 additive 字段：旧后端 / 旧存档没有它时这里
+ * 退回 `name`，界面与改动前完全一致。纯空白的别名（手改过的旧存档）当作
+ * 没设，和后端保存规则一致。
+ */
+function devDisplayName(d) {
+  if (!d) return "";
+  const alias = typeof d.alias === "string" ? d.alias.trim() : "";
+  return alias || d.name || d.dev_id || "";
+}
+
 async function pollStatus() {
   try {
     const s = await api("/api/status");
     state.devices = s.devices || [];
+    // WS-740：留一份原始响应，改名后重算顶栏副文案用。
+    state.lastStatus = s;
     // WS-561：先按这一轮的真实连接状态维护「本次连接」的起止，后面的
     // 重连分支才拿得到正确的稳定时长。
     syncConnectionCycles(state.devices);
-    // 设备列表（id / 名字）变化时重算日志设备下拉与行标签；签名没变就跳过，
-    // 免得每 1.2 秒把 300 行都扫一遍。
-    const devSig = state.devices.map((d) => `${d.dev_id}:${d.name || ""}`).join("|");
+    // 设备列表（id / 名字 / 别名）变化时重算日志设备下拉与行标签；签名没变
+    // 就跳过，免得每 1.2 秒把 300 行都扫一遍。
+    const devSig = state.devices.map((d) => `${d.dev_id}:${d.alias || ""}:${d.name || ""}`).join("|");
     if (devSig !== logDevSig) {
       logDevSig = devSig;
       syncLogDeviceUi();
@@ -1021,7 +1038,7 @@ function renderTopbar(sel, s) {
     const fw = sel.fw && sel.fw.version
       ? t("ui.fw_chip_line", { version: sel.fw.version, chip: sel.fw.chip || "" })
       : t("ui.waiting_device_info");
-    sub = `${sel.name} · ${fw}`;
+    sub = `${devDisplayName(sel)} · ${fw}`;
   }
   $("#statusSub").textContent = sub;
   $("#statusSub").title = sub;
@@ -1102,7 +1119,7 @@ function renderDevices() {
       : "dot" + (d.connected ? " ok" : (reason ? " warn" : ""));
     if (li._dot.className !== dotClass) li._dot.className = dotClass;
 
-    const name = d.name || d.dev_id || "BindDeckLite";
+    const name = devDisplayName(d) || "BindDeckLite";
     if (li._name.textContent !== name) li._name.textContent = name;
     // 名字被省略号截断时，悬停看全文。
     if (li._name.title !== name) li._name.title = name;
@@ -1195,6 +1212,8 @@ async function selectDevice(devId) {
   // 浮层里是上一台设备的状态，切设备即收起。
   closeCfgPopover(false);
   closeOtaWizard();
+  // WS-740：别名编辑框只作用于上一台设备，切走时丢弃未提交的输入。
+  closeAliasEditor();
   // 抽屉绑定的是上一台设备的 key 下标；切设备时直接收起，不还焦点
   // （焦点要落在新设备的 DOM 上，由后续渲染决定）。
   if (typeof closeKeyDrawer === "function") closeKeyDrawer(false);
@@ -2553,12 +2572,18 @@ function renderDeviceMeta() {
   const chip = state.cfg.chip || "ESP32";
   const fw = state.cfg.fw || {};
   // 概览 hero：设备名是主信息，芯片 / 固件 / 编译号合并成次行（不再重复展示）。
-  const name = state.cfg.name || state.selected || "—";
+  // WS-740：主标题用别名（alias || name）；可用铅笔按钮改本机存档里的名字。
+  const alias = typeof state.cfg.alias === "string" ? state.cfg.alias.trim() : "";
+  const name = devDisplayName(state.cfg) || state.selected || "—";
   const nameEl = $("#devName");
   if (nameEl) { nameEl.textContent = name; nameEl.title = name; }
+  const renameBtn = $("#btnRenameDevice");
+  if (renameBtn) renameBtn.hidden = !state.selected;
   const subEl = $("#devSub");
   if (subEl) {
-    const parts = [chip];
+    // 别名生效时副行以 BLE 名开头，真名（排障用）始终留在设备页上。
+    const parts = alias && state.cfg.name ? [state.cfg.name] : [];
+    parts.push(chip);
     if (fw.version) parts.push(t("ui.fw_version_short", { version: fw.version }));
     if (fw.build) parts.push(t("ui.build_label", { build: fw.build }));
     subEl.textContent = parts.join(" · ");
@@ -2601,6 +2626,132 @@ function renderDeviceMeta() {
   renderReadStatus();
   // 运行状态卡片（采样请求由 selectDevice / 重连 / 刷新 / 打开设备页触发）。
   renderSysinfo();
+}
+
+/* ---------------- WS-740 设备别名（hero 原地重命名） ----------------
+ *
+ * 别名只存在本机 config.json（devices.<id>.alias），不进固件、不进动作备份；
+ * BLE 名仍是 archive 里的 `name`，排障时仍能看到。改名成功后本地先回填，
+ * 不等 1.2 秒轮询，侧栏 / 顶栏 / hero 立刻换名。
+ */
+const ALIAS_MAX_CHARS = 24;
+let aliasSaving = false;
+
+/** 输入框里的值 → 存盘用的别名（trim；纯空白 = 清空）。 */
+function normalizeAlias(raw) {
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/** 是否超过 24 个 Unicode 字符（按码点计，emoji 算 1）。 */
+function aliasTooLong(alias) {
+  return Array.from(alias || "").length > ALIAS_MAX_CHARS;
+}
+
+/**
+ * 编辑框的按键决策：Enter 保存、Esc 取消。
+ *
+ * IME 组词中的 Enter（`isComposing`）属于输入法，不能当提交 —— 否则中文
+ * 用户选完词就把半截拼音存成了设备名。
+ */
+function aliasKeyAction(e) {
+  if (!e || e.isComposing) return "";
+  if (e.key === "Enter") return "save";
+  if (e.key === "Escape") return "cancel";
+  return "";
+}
+
+/** 打开编辑态：填当前别名，聚焦并全选（可以直接输入覆盖）。 */
+function openAliasEditor() {
+  if (!state.cfg || !state.selected) return;
+  aliasSaving = false;
+  $("#devAliasEditor").hidden = false;
+  $("#devAliasHint").hidden = false;
+  $("#devAliasError").hidden = true;
+  $("#devAliasError").textContent = "";
+  $("#btnRenameDevice").hidden = true;
+  const input = $("#devAliasInput");
+  input.disabled = false;
+  input.value = state.cfg.alias || "";
+  input.focus();
+  if (typeof input.select === "function") input.select();
+}
+
+/** 退出编辑态（取消 / 成功 / 切设备都走这里，输入丢弃）。 */
+function closeAliasEditor() {
+  aliasSaving = false;
+  const editor = $("#devAliasEditor");
+  if (editor) editor.hidden = true;
+  const hint = $("#devAliasHint");
+  if (hint) hint.hidden = true;
+  const error = $("#devAliasError");
+  if (error) { error.hidden = true; error.textContent = ""; }
+  const input = $("#devAliasInput");
+  if (input) {
+    input.disabled = false;
+    input.value = "";
+  }
+  const rename = $("#btnRenameDevice");
+  if (rename) rename.hidden = !state.selected;
+  const save = $("#btnAliasSave");
+  if (save) save.disabled = false;
+  const cancel = $("#btnAliasCancel");
+  if (cancel) cancel.disabled = false;
+}
+
+/** 保存中禁用输入与两个按钮，避免重复提交 / 半途改值。 */
+function setAliasBusy(busy) {
+  aliasSaving = busy;
+  ["#devAliasInput", "#btnAliasSave", "#btnAliasCancel"].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.disabled = busy;
+  });
+}
+
+/** 把新别名写回本地状态并重绘所有显示名出现的地方。 */
+function applyAlias(alias) {
+  const devId = state.selected;
+  if (!devId) return;
+  if (state.cfg) state.cfg.alias = alias;
+  const bucket = bucketFor(devId);
+  if (bucket.cfg) bucket.cfg.alias = alias;
+  const row = state.devices.find((d) => d.dev_id === devId);
+  if (row) row.alias = alias;
+  renderDevices();
+  renderTopbar(selectedDevice(), state.lastStatus || {});
+  renderDeviceMeta();
+  syncLogDeviceUi();
+  renderOta();
+  renderUpdateFw();
+}
+
+async function saveAlias() {
+  if (aliasSaving || !state.cfg || !state.selected) return;
+  const alias = normalizeAlias($("#devAliasInput").value);
+  const errorEl = $("#devAliasError");
+  if (aliasTooLong(alias)) {
+    errorEl.textContent = t("ui.alias_too_long", { limit: ALIAS_MAX_CHARS });
+    errorEl.hidden = false;
+    return;
+  }
+  errorEl.hidden = true;
+  errorEl.textContent = "";
+  setAliasBusy(true);
+  try {
+    const r = await api(`/api/device/${encodeURIComponent(state.selected)}/alias`, {
+      method: "POST",
+      body: JSON.stringify({ alias }),
+    });
+    if (!r || !r.ok) throw new Error((r && r.error) || t("error.alias_save_failed"));
+    const saved = typeof r.alias === "string" ? r.alias : alias;
+    applyAlias(saved);
+    closeAliasEditor();
+    toast(saved ? t("ui.alias_renamed", { name: saved }) : t("ui.alias_cleared"), "ok");
+  } catch (e) {
+    // 写盘失败：保留编辑态与用户输入，只把原因写出来，不弹成功提示。
+    errorEl.textContent = String((e && e.message) || e);
+    errorEl.hidden = false;
+    setAliasBusy(false);
+  }
 }
 
 function renderPins() {
@@ -4819,6 +4970,21 @@ async function init() {
       markDirty();
     };
   }
+  // WS-740：hero 铅笔 → 原地编辑别名。Enter 保存、Esc 取消；IME 组词中
+  // 的 Enter 交给输入法（isComposing），不提交；保存中两个按钮都禁用。
+  $("#btnRenameDevice").onclick = () => openAliasEditor();
+  $("#btnAliasSave").onclick = () => saveAlias();
+  $("#btnAliasCancel").onclick = () => closeAliasEditor();
+  const aliasInput = $("#devAliasInput");
+  if (aliasInput) {
+    aliasInput.onkeydown = (e) => {
+      const action = aliasKeyAction(e);
+      if (!action) return;
+      e.preventDefault();
+      if (action === "save") saveAlias();
+      else closeAliasEditor();
+    };
+  }
   $("#btnPing").onclick = () => devAction("ping", t("ui.ping_sent"));
   // 手动刷新运行状态（等待设备回 SYS: 行，不弹 toast）。
   $("#btnSysRefresh").onclick = async () => {
@@ -5168,7 +5334,7 @@ function renderOta() {
   renderOtaCompat(ota, connected);
 
   /* 3. 确认页：设备名 + 当前版本 → 新版本 + 不可断电提示 */
-  const devName = (state.cfg && state.cfg.name) || (sel && sel.name) || state.selected || "—";
+  const devName = devDisplayName(state.cfg) || devDisplayName(sel) || state.selected || "—";
   $("#otaConfirmDevice").textContent = `${devName}${t(connected ? "ui.connected_suffix" : "ui.disconnected_suffix")}`;
   const currentVersion = (sel && sel.fw && sel.fw.version)
     || (state.cfg && state.cfg.fw && state.cfg.fw.version) || "";
@@ -5959,7 +6125,7 @@ function renderUpdateFw() {
   if (noteStable) noteStable.hidden = isRolling;
   if (noteRolling) noteRolling.hidden = !isRolling;
 
-  if (dev) dev.textContent = sel ? sel.name || sel.dev_id : t("update.no_device");
+  if (dev) dev.textContent = sel ? devDisplayName(sel) : t("update.no_device");
 
   const info = fwDeviceInfo(sel);
   // 没有选中设备时「目标设备」已经写了未选择，状态行不必再重复一遍。

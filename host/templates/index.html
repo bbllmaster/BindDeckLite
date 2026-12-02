@@ -200,8 +200,24 @@
            （刷新 / 固件更新）。页内不再有 primary ——「应用配置」只在顶栏。 -->
       <section class="dev-hero" aria-labelledby="devOverviewTitle">
         <div class="hero-main">
-          <h3 class="hero-name" id="devOverviewTitle"><span id="devName">—</span></h3>
+          <div class="hero-title-row">
+            <h3 class="hero-name" id="devOverviewTitle"><span id="devName">—</span></h3>
+            <!-- WS-740：别名只改本机存档里的显示名，BLE 名仍是排障用的真名。 -->
+            <button class="btn ghost sm hero-rename" id="btnRenameDevice" type="button"
+                    title="重命名设备" aria-label="重命名设备"
+                    data-i18n-title="ui.alias_rename" data-i18n-aria-label="ui.alias_rename">✎</button>
+          </div>
           <p class="hero-sub" id="devSub">—</p>
+          <div class="hero-alias" id="devAliasEditor" hidden>
+            <input type="text" id="devAliasInput" class="hero-alias-input" autocomplete="off"
+                   title="设备别名" aria-label="设备别名"
+                   data-i18n-title="ui.alias_input_title" data-i18n-aria-label="ui.alias_input_title"
+                   placeholder="例如：书桌" data-i18n-placeholder="ui.alias_placeholder">
+            <button class="btn secondary sm" id="btnAliasSave" type="button" data-i18n="ui.alias_save">保存</button>
+            <button class="btn ghost sm" id="btnAliasCancel" type="button" data-i18n="ui.alias_cancel">取消</button>
+          </div>
+          <p class="hero-alias-hint" id="devAliasHint" data-i18n="ui.alias_hint" hidden>留空 = 使用默认名</p>
+          <p class="hero-alias-error" id="devAliasError" hidden></p>
         </div>
         <div class="hero-side">
           <span class="hero-layout" id="devLayout">—</span>

@@ -169,6 +169,10 @@ globalThis.__host = {
   state, bindLogFilters, bindHelp, setLogMoreFiltersOpen, resetLogFilters,
   syncLogFilterChrome, filterHelp, logFilterActive, buildLogRow,
   exportVisibleLog, retranslateLog, applyLogFilter, renderDesktop,
+  devDisplayName,
+  normalizeAlias,
+  aliasTooLong,
+  aliasKeyAction,
   isLogExportBusy: () => logExportBusy,
 };
 `, sandbox, { filename: "app.js" });
