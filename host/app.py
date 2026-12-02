@@ -1855,6 +1855,33 @@ def merge_actions_import(cfg: dict, validated: dict) -> tuple:
     return applied, skipped
 
 
+# WS-740: the user-chosen local alias is a *display* name only.  The BLE name
+# stays the truth used for troubleshooting, so ``device_cfg()`` must never
+# overwrite ``alias`` and the alias never reaches the firmware or an export.
+ALIAS_MAX_CHARS = 24
+
+
+def device_alias(dev_id: str) -> str:
+    """The local alias for one deck ("" when unset).
+
+    Reads the archive without creating an entry: ``/api/status`` and the link
+    watchdog run every couple of seconds and must not write ``config.json``
+    just because some deck showed up in a scan.  Whitespace-only values (an
+    older hand-edited file) read as unset, matching the save rule.
+    """
+    with _lock:
+        cfg = _config["devices"].get(dev_id)
+        if not isinstance(cfg, dict):
+            return ""
+    alias = cfg.get("alias")
+    return alias.strip() if isinstance(alias, str) else ""
+
+
+def device_display_name(dev_id: str, name: str = "") -> str:
+    """WS-740: what the log / tray copy calls a deck — alias, then BLE name."""
+    return device_alias(dev_id) or name or dev_id
+
+
 def new_device_cfg(chip: str = "ESP32", name: str = "") -> dict:
     """A fresh default configuration for one deck (ESP32 or C3 pin map)."""
     return {
@@ -1898,6 +1925,8 @@ def device_cfg(dev_id: str, chip: str = "", name: str = "") -> dict:
             if chip and cfg.get("chip") != chip:
                 cfg["chip"] = chip
             if name:
+                # WS-740: ``name`` is always the BLE name; ``alias`` is the
+                # user's display name and is deliberately left untouched.
                 cfg["name"] = name
             # WS-512: an archive written before this field existed was filled
             # by an explicit read / apply, so it is trusted.  ``setdefault``
@@ -2213,7 +2242,7 @@ def _link_watch_sample(now=None, devices=None) -> list:
         key = dev_id or dev.get("address") or ""
         if not key:
             continue
-        name = dev.get("name") or key
+        name = device_display_name(dev_id, dev.get("name") or key)
         connected = bool(dev.get("connected"))
         # WS-732: a deck we sent into config mode is *expected* to be offline
         # for minutes. Treat the whole hard-cap window like the 20 s
@@ -2973,6 +3002,8 @@ def device_list():
         out.append({
             "dev_id": dev_id,
             "name": cfg.get("name") or info.get("name") or dev_id,
+            # WS-740: additive local display name ("" when never renamed).
+            "alias": device_alias(dev_id),
             "address": info.get("address", ""),
             "connected": connected,
             # WS-395: why this deck is not reachable (None when there is no
@@ -6135,6 +6166,48 @@ def api_device_action(dev_id, action):
                             **_err(t("ui.cmd_not_sent_offline"))})
         return jsonify(result)
     return jsonify({"ok": False, "error": "unknown action"}), 404
+
+
+@app.route("/api/device/<dev_id>/alias", methods=["POST"])
+def api_device_alias(dev_id):
+    """WS-740: set / clear this deck's local display name.
+
+    A literal rule wins over the catch-all ``/api/device/<dev_id>/<action>``
+    in Werkzeug's ordering, so this never reaches ``api_device_action``.
+
+    The alias lives only in this host's archive: offline and config-mode
+    decks can be renamed, and nothing is sent to the device.  ``name`` (the
+    BLE name) is never touched.  Validation runs before any config access,
+    so a 25-character request leaves ``config.json`` byte-identical.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    raw = data.get("alias", "")
+    alias = (raw if isinstance(raw, str) else str(raw or "")).strip()
+    if len(alias) > ALIAS_MAX_CHARS:
+        return jsonify({"ok": False,
+                        **_err(t("error.alias_too_long", limit=ALIAS_MAX_CHARS))}), 400
+
+    cfg = device_cfg(dev_id)
+    with _lock:
+        had_old = "alias" in cfg
+        old = cfg.get("alias")
+        if alias:
+            cfg["alias"] = alias
+        else:
+            # Empty (or whitespace-only) means "back to the BLE name": the key
+            # is removed rather than stored as "", so an archive that was
+            # never renamed stays exactly as it was.
+            cfg.pop("alias", None)
+        if not save_config():
+            if had_old:
+                cfg["alias"] = old
+            else:
+                cfg.pop("alias", None)
+            return jsonify({"ok": False,
+                            **_err(t("error.alias_save_failed"))}), 500
+    return jsonify({"ok": True, "alias": alias})
 
 
 @app.route("/api/device/<dev_id>/sysinfo", methods=["POST"])

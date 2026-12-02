@@ -1336,6 +1336,23 @@ textarea.macro { resize: vertical; font-family: ui-monospace, Consolas, monospac
 .hero-main { min-width: 0; display: flex; flex-direction: column; gap: var(--sp-1); }
 .hero-name { font-size: var(--fs-section); font-weight: 700; letter-spacing: 0.2px; overflow-wrap: anywhere; }
 .hero-sub { color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+/* WS-740：名称行 = 设备名 + 铅笔；编辑态在同一块里原地替换。 */
+.hero-title-row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.hero-rename { flex: none; line-height: 1; }
+.hero-alias { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.hero-alias[hidden] { display: none; }
+.hero-alias-input {
+  flex: 1 1 12rem; min-width: 0;
+  padding: var(--sp-1) var(--sp-3); min-height: var(--ctl-h-sm);
+  font-size: var(--fs-sm); color: var(--text);
+  background: var(--card-2); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.hero-alias-input:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus-ring); }
+.hero-alias-input:disabled { opacity: 0.6; }
+.hero-alias-hint { color: var(--muted); font-size: var(--fs-sm); }
+.hero-alias-hint[hidden] { display: none; }
+.hero-alias-error { color: var(--danger); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.hero-alias-error[hidden] { display: none; }
 .hero-side { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
 .hero-layout {
   color: var(--accent); font-size: var(--fs-sm);
