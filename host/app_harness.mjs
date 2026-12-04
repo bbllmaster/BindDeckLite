@@ -188,6 +188,9 @@ globalThis.__host = {
   applyAlias,
   saveAlias,
   syncAliasRenameButton,
+  // WS-763：切设备用例要走生产入口，不能手改 state.selected 冒充。
+  selectDevice,
+  renderDeviceMeta,
   resetDefaultsGate,
   renderResetDefaults,
   resetDefaultsConfirmText,

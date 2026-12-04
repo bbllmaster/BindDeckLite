@@ -2668,7 +2668,10 @@ function aliasKeyAction(e) {
 /** 铅笔只在「有当前设备且不在编辑态」时显示；编辑态中不能让轮询重绘放回来。 */
 function syncAliasRenameButton() {
   const rename = $("#btnRenameDevice");
-  if (rename) rename.hidden = !state.selected || !$("#devAliasEditor").hidden;
+  // WS-763：编辑器节点可能不存在（裁剪过的页面 / 测试桩），读 .hidden 会抛错
+  // 并把 renderDeviceMeta() 整段带崩；缺失按「没在编辑」处理。
+  const editor = $("#devAliasEditor");
+  if (rename) rename.hidden = !state.selected || !!(editor && !editor.hidden);
 }
 
 /** 打开编辑态：填当前别名，聚焦并全选（可以直接输入覆盖）。 */
