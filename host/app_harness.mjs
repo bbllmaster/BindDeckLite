@@ -99,6 +99,8 @@ export function loadApp(opts = {}) {
     "#logSearch", "#logLevelChips", "#btnLogFilterReset", "#btnLogEmptyReset",
     "#btnLogMoreFilters", "#logMoreFilters", "#btnLogExport", "#helpModal",
     "#btnHelp", "#btnHelpClose", "#helpSearch", "#helpToc",
+    // WS-753: 恢复默认按钮（门控由 renderResetDefaults 写在它身上）。
+    "#btnResetDefaults",
     // WS-706: 掉线通知那一块（模板里带 hidden，渲染时按 tray_active 翻转）。
     "#notifyDisconnectBlock", "#notifyDisconnectToggle",
   ].forEach(reg);
@@ -159,6 +161,9 @@ export function loadApp(opts = {}) {
   run("reconnect_sync.js");
   run("cfg_status.js");
   run("keys.js");
+  // WS-707 / WS-753：休眠与恢复默认的门控都经 fwAtLeast() 读版本，
+  // 它依赖生产 ota_compat.js（index.html 同样先加载它）。
+  run("ota_compat.js");
   // WS-732：app.js 顶栏 / 侧栏 / 按钮门控都读它，和 index.html 的脚本集合一致。
   run("portal_state.js");
 
@@ -173,6 +178,12 @@ globalThis.__host = {
   normalizeAlias,
   aliasTooLong,
   aliasKeyAction,
+  resetDefaultsGate,
+  renderResetDefaults,
+  resetDefaultsConfirmText,
+  requestResetDefaults,
+  resetKeyLabels,
+  resetFieldValue,
   isLogExportBusy: () => logExportBusy,
 };
 `, sandbox, { filename: "app.js" });
