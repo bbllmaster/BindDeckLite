@@ -163,6 +163,20 @@ test("已选中的 C3 可用，title 为空", () => {
   assert.equal(ctx.el("#btnResetDefaults").title, "");
 });
 
+test("离线但已选中时仍可用：恢复只改本机，等连上再应用", () => {
+  const ctx = fresh();
+  const state = selectC3(ctx);
+  state.selectedConnected = false;
+
+  const gate = ctx.host.resetDefaultsGate();
+  ctx.host.renderResetDefaults();
+
+  assert.equal(gate.ok, true);
+  assert.equal(gate.reason, "");
+  assert.equal(ctx.el("#btnResetDefaults").disabled, false);
+  assert.equal(ctx.el("#btnResetDefaults").title, "");
+});
+
 /* ---------------- 确认框文案 ---------------- */
 
 test("确认框只列会变的项，逐项「当前值 → 默认值」", () => {
@@ -226,6 +240,24 @@ test("设备离线时注明只写本机存档", () => {
   }, before);
 
   assert.ok(text.includes("设备当前离线：恢复只写入本机存档"), text);
+});
+
+test("10 键布局只变第 11/12 项键码时不列同值「按键映射」行", () => {
+  const ctx = fresh();
+  // 可见的 10 项与默认完全一致；仅第 11/12 项（10 键布局看不见）键码不同，
+  // 后端因此仍报 changed=["keys"]。
+  const before = defaultCfg();
+  before.layout = 1;                 // LAYOUT_ENCODER
+  before.keys[10].code = 0x01;
+  before.keys[11].code = 0x02;
+  selectC3(ctx, before);
+
+  const text = ctx.host.resetDefaultsConfirmText({
+    cfg: defaultCfg(), changed: ["keys"], already_default: false,
+  }, before);
+
+  assert.ok(!text.includes("按键映射"), text);
+  assert.ok(!text.includes("F13–F22 → F13–F22"), text);
 });
 
 /* ---------------- already_default / 请求次序 ---------------- */
@@ -301,4 +333,66 @@ test("确认后把后端 cfg 写回草稿并置脏，两次请求都是本机接
   assert.ok(calls.every((c) => c.path.indexOf("/api/apply") < 0));
   assert.equal(state.cfg, after);
   assert.equal(ctx.host.state.dirty, true, "恢复后应进入「有未下发修改」");
+});
+
+test("点恢复前先把挂起的动作编辑落盘，旧存档覆盖不了它（WS-757）", async () => {
+  const ctx = fresh();
+  const draft = scrambledCfg();
+  // 用户刚改的动作还在草稿里，500 ms 自动保存尚未触发。
+  draft.keys[0].action = { type: "text", value: "hello", macro: [] };
+  // 服务端存档仍是上一次落盘的样子：第 1 键动作还是 none。
+  const server = JSON.parse(JSON.stringify(draft));
+  server.keys[0].action = { type: "none", value: "", macro: [] };
+  const state = selectC3(ctx, draft);
+  state.buckets.set("AA:BB:CC:DD:EE:03", {
+    cfg: draft, applied: JSON.parse(JSON.stringify(draft)),
+    lastResult: null, lastApply: null, ota: null, otaFile: null, otaStep: null,
+  });
+  // 模拟一次尚未触发的 500 ms 自动保存（假 DOM 的 timer 是桩，只需一个句柄）。
+  state.saveTimer = 123;
+
+  const calls = [];
+  const ok = (payload) => ({ ok: true, status: 200, statusText: "OK",
+                             json: async () => payload });
+  ctx.sandbox.confirm = () => true;
+  ctx.sandbox.renderKeys = () => {};
+  ctx.sandbox.renderEncoder = () => {};
+  ctx.sandbox.renderPins = () => {};
+  ctx.sandbox.renderDeviceMeta = () => {};
+  ctx.sandbox.renderCfgStatus = () => {};
+  ctx.sandbox.validatePins = () => [];
+  ctx.sandbox.fetch = async (path, opts) => {
+    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    if (path.indexOf("/api/config/") === 0) {
+      calls.push({ kind: "save", body });
+      Object.assign(server, body);          // 落盘后服务端存档就是草稿
+      return ok({ ok: true });
+    }
+    if (path.indexOf("/reset-defaults") >= 0) {
+      calls.push({ kind: body && body.preview ? "preview" : "apply", body });
+      // 后端以服务端存档为基准恢复，动作字段原样保留。
+      const after = JSON.parse(JSON.stringify(server));
+      const defaults = defaultCfg();
+      after.pins = defaults.pins;
+      after.layout = defaults.layout;
+      after.sleep = defaults.sleep;
+      after.gesture_enabled = true;
+      after.keys = defaults.keys.map((k, i) => Object.assign({}, k, {
+        action: (server.keys[i] || {}).action,
+      }));
+      after.encoder = { mode: 0, inverted: false, actions: server.encoder.actions };
+      return ok({ ok: true, cfg: after, changed: ["pins", "keys"],
+                  already_default: false });
+    }
+    return ok({});
+  };
+
+  await ctx.host.requestResetDefaults();
+
+  assert.equal(calls[0].kind, "save", "必须先落盘再让后端算默认值");
+  assert.equal(calls[0].body.keys[0].action.value, "hello");
+  assert.equal(calls[1].kind, "preview");
+  assert.equal(calls[2].kind, "apply");
+  assert.equal(state.cfg.keys[0].action.value, "hello",
+    "未下发的动作编辑不能被存档旧值覆盖");
 });

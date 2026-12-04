@@ -3298,14 +3298,16 @@ function setDirty(dirty) {
 }
 
 async function saveConfigFor(devId, cfg) {
-  if (!devId || !cfg) return;
+  if (!devId || !cfg) return false;
   try {
     await api(`/api/config/${encodeURIComponent(devId)}`, {
       method: "POST",
       body: JSON.stringify(cfg),
     });
+    return true;
   } catch (e) {
     toast(t("ui.save_failed") + e.message, "bad");
+    return false;
   }
 }
 
@@ -5550,6 +5552,22 @@ function resetKeyMods(keys, count) {
     .some((k) => k && Number(k.mods || 0) !== 0);
 }
 
+/**
+ * 前 count 个可见输入的 code / label / mods 是否有变化（WS-757）。
+ *
+ * 后端按 12 项算 ``changed``，10 键布局下第 11/12 项的键码变化用户根本看不到；
+ * 拿它去列「F13–F22 → F13–F22」这种同值行只会让人以为出了别的问题。
+ */
+function resetKeysVisibleChanged(before, after, count) {
+  const pick = (keys) => (Array.isArray(keys) ? keys : []).slice(0, count)
+    .map((k) => [
+      (k || {}).code === undefined ? null : Number(k.code),
+      String((k || {}).label || ""),
+      Number((k || {}).mods || 0),
+    ]);
+  return !sameJson(pick((before || {}).keys), pick((after || {}).keys));
+}
+
 /** 一个恢复项在某一侧（当前 / 默认）的可读值。 */
 function resetFieldValue(field, cfg, count) {
   const c = cfg || {};
@@ -5594,6 +5612,8 @@ function resetDefaultsConfirmText(preview, before) {
   const count = twelve ? INPUT_COUNT_12KEY : INPUT_COUNT_ENCODER;
   const changed = Array.isArray(preview && preview.changed) ? preview.changed : [];
   const lines = RESET_FIELD_ORDER.filter((f) => changed.indexOf(f) >= 0)
+    // WS-757：10 键布局只认前 10 项，避免列出一条同值「按键映射」。
+    .filter((f) => f !== "keys" || resetKeysVisibleChanged(old, after, count))
     .map((f) => {
       let to = resetFieldValue(f, after, count);
       if (f === "keys" && resetKeyMods(old.keys, count)) {
@@ -5642,6 +5662,11 @@ async function requestResetDefaults() {
     return;
   }
   const devId = state.selected;
+  // WS-757：先把挂起的自动保存落盘，再让后端以它算默认值。否则点按钮前
+  // <500 ms 内改的动作 / 宏还在草稿里，后端返回的旧 cfg 会把这次编辑抹掉。
+  cancelPendingSave();
+  if (!(await saveConfigFor(devId, state.cfg))) return;
+  if (state.selected !== devId) return;
   const before = snapshotCfg(state.cfg);
   const url = `/api/device/${encodeURIComponent(devId)}/reset-defaults`;
   let preview;

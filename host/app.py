@@ -310,8 +310,39 @@ def pin_chip(chip: str) -> str:
     Firmware sends ``C3`` or ``ESP32`` (main.cpp FW_CHIP); older configs may
     carry ``ESP32C3`` or an empty string, which falls back to the classic map
     exactly like ``new_device_cfg()`` does.
+
+    This is for *display*: it maps anything without "C3" onto the classic
+    profile. Anything that must not be guessed (WS-757) uses ``known_chip()``.
     """
     return "C3" if "C3" in (chip or "").upper() else "ESP32"
+
+
+# WS-757: every spelling an archive's ``chip`` is allowed to carry, mapped to
+# the canonical pin profile. The firmware reports ``ESP32`` / ``C3``; v1.x
+# archives may hold ``ESP32C3`` (see ``pin_chip``); a hand-edited backup may
+# carry a board/env name (``esp32dev`` / ``esp32c3`` / ``esp32c3_16mb`` — both
+# C3 boards share one chip). Anything else — a future board name,
+# ``ESP32-S3``, a typo — is *unknown*: callers that write pins must reject it
+# instead of silently landing on the ESP32 table.
+CHIP_IDENTITIES = {
+    "esp32": "ESP32",
+    "esp32dev": "ESP32",
+    "c3": "C3",
+    "esp32c3": "C3",
+    "esp32c3_16mb": "C3",
+}
+
+
+def known_chip(chip) -> str:
+    """Canonical pin profile ("ESP32" / "C3") for a stored chip, else ``""``.
+
+    Case- and whitespace-insensitive, but deliberately not a substring match:
+    accepting ``ESP32-C3`` would also accept ``ESP32-S3`` and write the wrong
+    pin table, which is exactly the failure mode WS-753 set out to prevent.
+    """
+    if not isinstance(chip, str):
+        return ""
+    return CHIP_IDENTITIES.get(chip.strip().lower(), "")
 
 
 def _pin_span_text(spans, sep="、") -> str:
@@ -1932,8 +1963,15 @@ def reset_device_defaults(cfg: dict, chip: str) -> list:
     ``keys`` always keeps its 12 entries: the tail two are the 12-key layout's
     codes (F23/F24), and truncating them would silently drop their actions.
     Only ``code`` / ``label`` / ``mods`` are rewritten; ``action`` is untouched.
+
+    Raises ``ValueError`` for an unknown chip: this is the last line of defence
+    for direct callers (the HTTP route checks first), and ``new_device_cfg``
+    would otherwise hand back the ESP32 table by default.
     """
-    defaults = new_device_cfg(chip)
+    profile = known_chip(chip)
+    if not profile:
+        raise ValueError("chip_unknown")
+    defaults = new_device_cfg(profile)
     changed = []
 
     if list(cfg.get("pins") or []) != list(defaults["pins"]):
@@ -6298,9 +6336,10 @@ def api_device_reset_defaults(dev_id):
     answer on a deep copy without saving, so the confirmation dialog can show
     「current → default」 and a cancel leaves config.json byte-identical.
 
-    ``chip`` is required. Falling back to ESP32 would write ESP32 pin numbers
-    onto a C3 (or the reverse) — the one failure mode that looks exactly like
-    a dead deck.
+    ``chip`` must be a known identity (``ESP32`` / ``C3`` / legacy
+    ``ESP32C3``). Falling back to ESP32 would write ESP32 pin numbers onto a
+    C3 (or the reverse) — the one failure mode that looks exactly like a dead
+    deck; an unknown non-empty value is rejected just like an empty one.
     """
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -6312,11 +6351,13 @@ def api_device_reset_defaults(dev_id):
         if not isinstance(live, dict):
             return jsonify({"ok": False, "error": "chip_unknown",
                             "error_code": "chip_unknown"}), 400
-        chip = live.get("chip")
-        if not isinstance(chip, str) or not chip.strip():
+        # WS-757: normalise first, then require a known identity. The old
+        # non-empty check let "ESP32-C3" through and ``new_device_cfg``'s
+        # ``DEFAULT_PINS.get(chip, ESP32)`` silently wrote classic pins.
+        chip = known_chip(live.get("chip"))
+        if not chip:
             return jsonify({"ok": False, "error": "chip_unknown",
                             "error_code": "chip_unknown"}), 400
-        chip = chip.strip()
         cfg = copy.deepcopy(live) if preview else live
         before = None if preview else copy.deepcopy(live)
         changed = reset_device_defaults(cfg, chip)
