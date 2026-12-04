@@ -196,3 +196,136 @@ test("编辑态中重绘不放回铅笔，取消后才恢复", () => {
   host.syncAliasRenameButton();
   assert.equal(el("#btnRenameDevice").hidden, true, "没有选中设备时不显示铅笔");
 });
+
+/* ---------------- WS-763：走真实 selectDevice() 的切设备路径 ---------------- */
+
+/**
+ * selectDevice() 切到已有缓存的设备时会重绘按键卡，生产代码在
+ * `document.createElement` 出来的卡片里再查 `.edit` / `.test`。桩节点不解析
+ * innerHTML，默认查不到子节点，这里让新建节点的子查询总能拿到一个桩 —— 只影响
+ * 本次切设备调用链，不动共享 harness 里既有的 null 语义。
+ */
+function permissiveChildren(doc) {
+  const create = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const node = create(tag);
+    node.querySelector = (sel) => node._q[sel] || (node._q[sel] = makeEl(sel));
+    // 生产代码用的是现代 DOM 的 Element.append / prepend，桩节点只有
+    // appendChild / insertBefore。
+    node.append = (...kids) => kids.forEach((k) => node.appendChild(k));
+    node.prepend = (...kids) => {
+      const first = node.children[0] || null;
+      kids.forEach((k) => node.insertBefore(k, first));
+    };
+    return node;
+  };
+}
+
+/** A 选中且编辑态打开、B 已有缓存：切设备用例的共同起点。 */
+function aliasApp(fetchImpl) {
+  const app = loadApp({ fetch: fetchImpl });
+  const { host, el } = app;
+  permissiveChildren(app.sandbox.document);
+  const s = host.state;
+  s.devices = twoDevices();
+  s.buckets.set(A, { cfg: { dev_id: A, name: NAME_A } });
+  s.buckets.set(B, { cfg: { dev_id: B, name: NAME_B } });
+  s.deviceRows.set(A, deviceRow());
+  s.deviceRows.set(B, deviceRow());
+  s.selected = A;
+  s.cfg = s.buckets.get(A).cfg;
+  el("#devName").textContent = NAME_A;
+  el("#devAliasEditor").hidden = false;
+  el("#devAliasInput").value = DESK;
+  return { host, el, s };
+}
+
+/** 只放行改名请求，其余和默认桩一样断网；顺便记录请求 URL。 */
+function aliasFetch(handler) {
+  const urls = [];
+  const fetch = async (url, opts) => {
+    if (!url.includes("/alias")) throw new Error("no network in test");
+    urls.push(url);
+    return handler(url, opts);
+  };
+  return { urls, fetch };
+}
+
+const aliasUrl = (devId) => `/api/device/${encodeURIComponent(devId)}/alias`;
+const failedAliasResponse = () => ({
+  ok: false, status: 500, statusText: "ERR",
+  json: async () => ({ ok: false, error: "写盘失败" }),
+});
+
+test("切走后请求失败：错误行留给 B，只弹一条 bad 提示", async () => {
+  let releaseA;
+  const gateA = new Promise((r) => { releaseA = r; });
+  const { urls, fetch } = aliasFetch(async () => {
+    await gateA;
+    return failedAliasResponse();
+  });
+  const { host, el } = aliasApp(fetch);
+  el("#noticeCenter").children.length = 0;
+
+  const pendingA = host.saveAlias();
+  // 真实切换入口：selectDevice() → closeAliasEditor()，不手改 state.selected。
+  await host.selectDevice(B);
+  assert.equal(host.state.selected, B);
+  releaseA();
+  await pendingA;
+
+  // 请求只打了提交时那台（A），失败也不能写进 B 的错误行。
+  assert.deepEqual(urls, [aliasUrl(A)]);
+  assert.equal(el("#devAliasError").textContent, "");
+  assert.equal(el("#devAliasError").hidden, true);
+  // 只剩一条提示，且是 bad 的错误原因（不是成功提示）。
+  const notices = el("#noticeCenter").children;
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].classList.contains("bad"), true);
+});
+
+test("切到 B 后保存：aliasSaving 已复位，会真的对 B 再发一次请求", async () => {
+  let releaseA;
+  const gateA = new Promise((r) => { releaseA = r; });
+  const { urls, fetch } = aliasFetch(async (url) => {
+    if (url === aliasUrl(A)) {
+      await gateA;
+      return failedAliasResponse();
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, alias: "客厅" }) };
+  });
+  const { host, el } = aliasApp(fetch);
+
+  const pendingA = host.saveAlias();
+  await host.selectDevice(B);
+  releaseA();
+  await pendingA;
+  assert.equal(urls.length, 1, "上一轮只应发出 A 的那次请求");
+
+  // 切到 B 后重新编辑并保存：上一轮遗留的 busy 若没复位，这里会直接 return。
+  el("#devAliasEditor").hidden = false;
+  el("#devAliasInput").value = "客厅";
+  await host.saveAlias();
+
+  assert.deepEqual(urls, [aliasUrl(A), aliasUrl(B)]);
+  assert.equal(host.state.cfg.alias, "客厅");
+  // 成功保存后编辑态关闭，铅笔按选中态回到可见。
+  assert.equal(el("#devAliasEditor").hidden, true);
+});
+
+test("devAliasEditor 缺失时 renderDeviceMeta 不抛错，铅笔按选中态显示", () => {
+  const { host, el, sandbox } = loadApp();
+  const doc = sandbox.document;
+  const realQuerySelector = doc.querySelector.bind(doc);
+  // 裁剪过的页面 / 旧模板里可能没有编辑框节点。
+  doc.querySelector = (sel) => (sel === "#devAliasEditor" ? null : realQuerySelector(sel));
+  host.state.selected = A;
+  host.state.cfg = { dev_id: A, name: NAME_A };
+
+  assert.doesNotThrow(() => host.renderDeviceMeta());
+  assert.equal(el("#btnRenameDevice").hidden, false, "没有编辑框时应显示铅笔");
+
+  host.state.selected = null;
+  assert.doesNotThrow(() => host.syncAliasRenameButton());
+  assert.equal(el("#btnRenameDevice").hidden, true, "没有选中设备时不显示铅笔");
+});
