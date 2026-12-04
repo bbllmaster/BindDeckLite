@@ -8,7 +8,7 @@
 2. 保留 keys[].action、encoder.actions、alias、name、trusted、chip、tz 与
    能力探测标志——动作与宏是本单的「不破坏」底线；
 3. 12 键布局下 ``keys`` 长度仍是 12（F23/F24 填位，不截断动作）；
-4. ``chip`` 为空一律 400，绝不按 ESP32 猜；
+4. ``chip`` 为空或非空未知值一律 400，绝不按 ESP32 猜；
 5. 已经全是默认值时 ``already_default`` 为真、``changed`` 为空、不再写日志；
 6. 全程不向设备发任何 ``CFG:`` / ``CMD:``（``send`` 一次都没被调用），
    并且 ``preview`` 不写盘——确认框取消后存档逐字节不变。
@@ -209,6 +209,54 @@ def test_missing_archive_is_chip_unknown(client, cfgfile):
     assert res.status_code == 400
     assert res.get_json()["error"] == "chip_unknown"
     assert not cfgfile.exists()
+
+
+@pytest.mark.parametrize("chip", ["ESP32-C3", "ESP32-S3", "esp32c3_2mb",
+                                  "unknown"])
+def test_nonempty_unknown_chip_is_rejected_not_guessed(client, cfgfile, chip):
+    """WS-757：非空但不在白名单的 chip 也必须 400，不能落到 ESP32 表。"""
+    cfg = scrambled_cfg()
+    cfg["chip"] = chip
+    seed(cfg)
+    scrambled_pins = list(cfg["pins"])
+
+    res = client.post("/api/device/%s/reset-defaults" % DEV, json={})
+
+    assert res.status_code == 400
+    body = res.get_json()
+    assert body["error"] == "chip_unknown"
+    assert body["error_code"] == "chip_unknown"
+    # 草稿内存与 config.json 都没变，也没有写日志。
+    assert not cfgfile.exists()
+    assert app._config["devices"][DEV]["pins"] == scrambled_pins
+    assert len(app._events) == 0
+
+
+@pytest.mark.parametrize("chip,profile", [
+    ("C3", "C3"), ("c3", "C3"), ("ESP32C3", "C3"), (" esp32c3 ", "C3"),
+    ("esp32c3_16mb", "C3"), ("ESP32", "ESP32"), ("esp32", "ESP32"),
+    ("esp32dev", "ESP32"),
+])
+def test_known_chip_spellings_are_normalised(client, chip, profile):
+    """WS-757：已知写法先归一，C3 一律用 C3 引脚表，ESP32 用经典表。"""
+    cfg = scrambled_cfg(profile)
+    cfg["chip"] = chip
+    seed(cfg)
+
+    body = client.post("/api/device/%s/reset-defaults" % DEV,
+                       json={}).get_json()
+
+    assert body["ok"] is True
+    assert body["cfg"]["pins"] == app.DEFAULT_PINS[profile]
+    assert body["cfg"]["chip"] == chip
+
+
+def test_reset_helper_rejects_unknown_chip_directly():
+    """绕过 HTTP 也绝不猜：直接调生产函数同样拒绝。"""
+    cfg = app.new_device_cfg("C3")
+
+    with pytest.raises(ValueError):
+        app.reset_device_defaults(cfg, "ESP32-S3")
 
 
 def test_already_default_second_time(client):
