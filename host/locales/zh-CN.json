@@ -30,6 +30,7 @@
   "error.actions_import_too_large": "文件超过 {limit} KB，这不像一份动作备份",
   "error.actions_import_too_many": "输入超过 {limit} 项，这不像一份动作备份",
   "error.actions_input_n": "第 {n} 个输入",
+  "error.alias_invalid": "设备名必须是文本",
   "error.alias_save_failed": "保存设备名失败：无法写入配置文件",
   "error.alias_too_long": "设备名最多 {limit} 个字符",
   "error.already_running": "BindDeckLite 已在运行，但无法唤起它的窗口。请从任务栏或托盘打开已有窗口；若确实没有窗口，请先结束已有的 BindDeckLite 进程再重新启动。",

@@ -30,6 +30,7 @@
   "error.actions_import_too_large": "The file is larger than {limit} KB; this does not look like an action backup",
   "error.actions_import_too_many": "More than {limit} inputs; this does not look like an action backup",
   "error.actions_input_n": "Input #{n}",
+  "error.alias_invalid": "Device name must be text",
   "error.alias_save_failed": "Could not save the device name: config file write failed",
   "error.alias_too_long": "Device name must be at most {limit} characters",
   "error.already_running": "BindDeckLite is already running but its window could not be raised. Open the existing window from the taskbar or the tray; if there really is no window, end the running BindDeckLite process and start it again.",
