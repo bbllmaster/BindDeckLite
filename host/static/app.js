@@ -2579,8 +2579,7 @@ function renderDeviceMeta() {
   const name = devDisplayName(state.cfg) || state.selected || "—";
   const nameEl = $("#devName");
   if (nameEl) { nameEl.textContent = name; nameEl.title = name; }
-  const renameBtn = $("#btnRenameDevice");
-  if (renameBtn) renameBtn.hidden = !state.selected;
+  syncAliasRenameButton();
   const subEl = $("#devSub");
   if (subEl) {
     // 别名生效时副行以 BLE 名开头，真名（排障用）始终留在设备页上。
@@ -2658,10 +2657,18 @@ function aliasTooLong(alias) {
  * 用户选完词就把半截拼音存成了设备名。
  */
 function aliasKeyAction(e) {
-  if (!e || e.isComposing) return "";
+  // keyCode 229 是「这次按键来自 IME」的老式信号：部分浏览器组词确认时
+  // isComposing 已经翻回 false，只靠它会漏判。
+  if (!e || e.isComposing || e.keyCode === 229) return "";
   if (e.key === "Enter") return "save";
   if (e.key === "Escape") return "cancel";
   return "";
+}
+
+/** 铅笔只在「有当前设备且不在编辑态」时显示；编辑态中不能让轮询重绘放回来。 */
+function syncAliasRenameButton() {
+  const rename = $("#btnRenameDevice");
+  if (rename) rename.hidden = !state.selected || !$("#devAliasEditor").hidden;
 }
 
 /** 打开编辑态：填当前别名，聚焦并全选（可以直接输入覆盖）。 */
@@ -2695,7 +2702,7 @@ function closeAliasEditor() {
     input.value = "";
   }
   const rename = $("#btnRenameDevice");
-  if (rename) rename.hidden = !state.selected;
+  if (rename) syncAliasRenameButton();
   const save = $("#btnAliasSave");
   if (save) save.disabled = false;
   const cancel = $("#btnAliasCancel");
@@ -2711,25 +2718,33 @@ function setAliasBusy(busy) {
   });
 }
 
-/** 把新别名写回本地状态并重绘所有显示名出现的地方。 */
-function applyAlias(alias) {
-  const devId = state.selected;
+/**
+ * 把新别名写回**指定设备**的本地状态，并按需重绘。
+ *
+ * WS-744：`devId` 必须是提交时的那台设备，不能读 `state.selected` —— 请求
+ * 往返的 1.2 s 里用户可能已经切到另一台。切走时只更新该设备的缓存与侧栏行，
+ * 不碰当前设备的 hero / 顶栏，否则会把 B 显示成 A 的新名字。
+ */
+function applyAlias(devId, alias) {
   if (!devId) return;
-  if (state.cfg) state.cfg.alias = alias;
   const bucket = bucketFor(devId);
   if (bucket.cfg) bucket.cfg.alias = alias;
   const row = state.devices.find((d) => d.dev_id === devId);
   if (row) row.alias = alias;
+  if (state.selected === devId && state.cfg) state.cfg.alias = alias;
   renderDevices();
+  syncLogDeviceUi();
+  if (state.selected !== devId) return;
   renderTopbar(selectedDevice(), state.lastStatus || {});
   renderDeviceMeta();
-  syncLogDeviceUi();
   renderOta();
   renderUpdateFw();
 }
 
 async function saveAlias() {
   if (aliasSaving || !state.cfg || !state.selected) return;
+  // 提交这一刻的目标设备：请求返回时 state.selected 可能已经变了。
+  const devId = state.selected;
   const alias = normalizeAlias($("#devAliasInput").value);
   const errorEl = $("#devAliasError");
   if (aliasTooLong(alias)) {
@@ -2741,17 +2756,27 @@ async function saveAlias() {
   errorEl.textContent = "";
   setAliasBusy(true);
   try {
-    const r = await api(`/api/device/${encodeURIComponent(state.selected)}/alias`, {
+    const r = await api(`/api/device/${encodeURIComponent(devId)}/alias`, {
       method: "POST",
       body: JSON.stringify({ alias }),
     });
     if (!r || !r.ok) throw new Error((r && r.error) || t("error.alias_save_failed"));
     const saved = typeof r.alias === "string" ? r.alias : alias;
-    applyAlias(saved);
+    applyAlias(devId, saved);
+    if (state.selected !== devId) {
+      // 已切到另一台：A 已写盘、侧栏行已更新，但界面上的编辑态属于 B，
+      // 不能关掉、不能弹「已重命名为 A 的新名字」。
+      return;
+    }
     closeAliasEditor();
     toast(saved ? t("ui.alias_renamed", { name: saved }) : t("ui.alias_cleared"), "ok");
   } catch (e) {
     // 写盘失败：保留编辑态与用户输入，只把原因写出来，不弹成功提示。
+    if (state.selected !== devId) {
+      // 目标已不是当前设备，错误行属于 B，不能把 A 的失败写进去。
+      toast(String((e && e.message) || e), "bad");
+      return;
+    }
     errorEl.textContent = String((e && e.message) || e);
     errorEl.hidden = false;
     setAliasBusy(false);

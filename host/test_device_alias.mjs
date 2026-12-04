@@ -10,11 +10,15 @@
 //
 // 修复前：deviceDisplayName() 只读 name，app.js 没有 devDisplayName，
 // 本文件全部失败。
+//
+// WS-744 追加：改名请求返回前切到另一台设备时，别名只能写回提交时那台，
+// 当前设备的 hero / 编辑草稿 / 成功提示都不能被污染；编辑态中重绘不放回
+// 铅笔；IME 组词确认的 keyCode 229 不当作提交。
 import test from "node:test";
 import assert from "node:assert/strict";
 
 import LogDevice from "./static/log_device.js";
-import { loadApp } from "./app_harness.mjs";
+import { loadApp, makeEl } from "./app_harness.mjs";
 
 const { deviceDisplayName, deviceOptions, rowDeviceLabel, logCopyText } = LogDevice;
 
@@ -100,5 +104,95 @@ test("编辑框按键：Enter 保存、Esc 取消、IME 组词中的 Enter 不�
   assert.equal(host.aliasKeyAction({ key: "Escape" }), "cancel");
   assert.equal(host.aliasKeyAction({ key: "a" }), "");
   assert.equal(host.aliasKeyAction({ key: "Enter", isComposing: true }), "");
+  // 部分浏览器组词确认时 isComposing 已翻回 false，只能靠 keyCode 229 兜底。
+  assert.equal(host.aliasKeyAction({ key: "Enter", keyCode: 229 }), "");
   assert.equal(host.aliasKeyAction(null), "");
+});
+
+/* ---------------- WS-744：改名中途切设备 ---------------- */
+
+/** 侧栏行的 DOM 桩：renderDevices 只增量写这几个子节点。 */
+function deviceRow() {
+  const li = makeEl("li");
+  li._dot = makeEl("span");
+  li._name = makeEl("b");
+  li._sub = makeEl("small");
+  return li;
+}
+
+function twoDevices() {
+  return [
+    { dev_id: A, name: NAME_A, connected: true },
+    { dev_id: B, name: NAME_B, connected: true },
+  ];
+}
+
+test("改名中途切设备：别名写回提交时那台，B 的 hero / 草稿 / 提示都不动", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const urls = [];
+  const { host, el } = loadApp({
+    fetch: async (url) => {
+      // 启动时的 /api/status 等照样断网（和默认桩一致），只放行改名请求。
+      if (!url.includes("/alias")) throw new Error("no network in test");
+      urls.push(url);
+      await gate;
+      return { ok: true, status: 200, json: async () => ({ ok: true, alias: DESK }) };
+    },
+  });
+
+  const s = host.state;
+  s.devices = twoDevices();
+  s.selected = A;
+  s.cfg = { dev_id: A, name: NAME_A };
+  s.buckets.set(A, { cfg: { dev_id: A, name: NAME_A } });
+  s.buckets.set(B, { cfg: { dev_id: B, name: NAME_B } });
+  s.deviceRows.set(A, deviceRow());
+  s.deviceRows.set(B, deviceRow());
+
+  el("#devName").textContent = NAME_A;
+  el("#devAliasEditor").hidden = false;
+  el("#devAliasInput").value = DESK;
+  // 启动时的断网提示不属于本次改名，先清掉再做「没弹成功提示」的断言。
+  el("#noticeCenter").children.length = 0;
+
+  const pending = host.saveAlias();
+  // 请求还在飞：用户切到 B 并开始改 B 的名字。
+  s.selected = B;
+  s.cfg = { dev_id: B, name: NAME_B };
+  el("#devName").textContent = NAME_B;
+  el("#devAliasEditor").hidden = false;
+  el("#devAliasInput").value = "客厅";
+  release();
+  await pending;
+
+  // 请求打的是提交时那台（A），不是切换后的 B。
+  assert.deepEqual(urls, [`/api/device/${encodeURIComponent(A)}/alias`]);
+  // A 的缓存与侧栏行拿到新名字。
+  assert.equal(s.buckets.get(A).cfg.alias, DESK);
+  assert.equal(s.devices.find((d) => d.dev_id === A).alias, DESK);
+  // B 的当前配置没有被打上 A 的别名，hero / 编辑草稿原样保留。
+  assert.equal("alias" in s.cfg, false);
+  assert.equal(el("#devName").textContent, NAME_B);
+  assert.equal(el("#devAliasInput").value, "客厅");
+  // 也不弹 A 的「已重命名为…」成功提示。
+  assert.equal(el("#noticeCenter").children.length, 0);
+});
+
+test("编辑态中重绘不放回铅笔，取消后才恢复", () => {
+  const { host, el } = loadApp();
+  host.state.selected = A;
+  host.state.cfg = { dev_id: A, name: NAME_A };
+
+  el("#devAliasEditor").hidden = false;
+  host.syncAliasRenameButton();
+  assert.equal(el("#btnRenameDevice").hidden, true, "编辑态不应出现铅笔");
+
+  el("#devAliasEditor").hidden = true;
+  host.syncAliasRenameButton();
+  assert.equal(el("#btnRenameDevice").hidden, false, "非编辑态仍可点铅笔");
+
+  host.state.selected = null;
+  host.syncAliasRenameButton();
+  assert.equal(el("#btnRenameDevice").hidden, true, "没有选中设备时不显示铅笔");
 });

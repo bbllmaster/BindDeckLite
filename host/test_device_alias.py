@@ -216,10 +216,29 @@ def test_write_failure_keeps_the_old_alias(client, cfgfile, monkeypatch):
     assert cfgfile.read_bytes() == before
 
 
-# --- 空 body / 非字符串不会 500 ---------------------------------------
+# --- 非字符串 alias 直接 400（WS-744 nit）-------------------------------
 
-def test_non_string_payload_is_trimmed_not_crashing(client, cfgfile):
-    r = client.post("/api/device/%s/alias" % DEV, json={"alias": 12345})
+def test_non_string_alias_is_rejected_and_not_written(client, cfgfile):
+    # 先建出存档作为基线：拒绝请求必须让文件字节保持不变。
+    client.get("/api/config/%s" % DEV)
+    before = cfgfile.read_bytes()
+
+    for raw in (True, 12345, None, ["书桌"]):
+        r = client.post("/api/device/%s/alias" % DEV, json={"alias": raw})
+        assert r.status_code == 400, raw
+        body = r.get_json()
+        assert body["ok"] is False
+        assert body["code"] == "error.alias_invalid"
+
+    # 没有把 true 强转成 "True" 写进存档。
+    assert cfgfile.read_bytes() == before
+    assert app.device_alias(DEV) == ""
+
+
+def test_blank_body_still_clears_the_alias(client, cfgfile):
+    # 空 body / 缺字段是「清空」，不是 400：只有显式给了非字符串才拒绝。
+    client.post("/api/device/%s/alias" % DEV, json={"alias": ALIAS})
+    r = client.post("/api/device/%s/alias" % DEV, json={})
     assert r.status_code == 200
-    assert r.get_json() == {"ok": True, "alias": "12345"}
-    assert _on_disk(cfgfile)["devices"][DEV]["alias"] == "12345"
+    assert r.get_json() == {"ok": True, "alias": ""}
+    assert not _alias_in_cfg(_on_disk(cfgfile)["devices"][DEV])

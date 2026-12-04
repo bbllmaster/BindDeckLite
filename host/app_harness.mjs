@@ -103,6 +103,11 @@ export function loadApp(opts = {}) {
     "#btnResetDefaults",
     // WS-706: 掉线通知那一块（模板里带 hidden，渲染时按 tray_active 翻转）。
     "#notifyDisconnectBlock", "#notifyDisconnectToggle",
+    // WS-744: hero 别名编辑态与切设备用例要读到同一批节点（编辑框 / 铅笔 /
+    // 错误行 / 成功提示容器），不能每次 querySelector 都拿到新桩。
+    "#devAliasEditor", "#devAliasInput", "#devAliasError", "#devAliasHint",
+    "#btnRenameDevice", "#btnAliasSave", "#btnAliasCancel",
+    "#devName", "#devSub", "#deviceList", "#noticeCenter",
   ].forEach(reg);
 
   const sections = [
@@ -161,6 +166,8 @@ export function loadApp(opts = {}) {
   run("reconnect_sync.js");
   run("cfg_status.js");
   run("keys.js");
+  // WS-744：侧栏增量渲染读 window.DeviceRow，index.html 里同样在 app.js 之前。
+  run("device_row.js");
   // WS-707 / WS-753：休眠与恢复默认的门控都经 fwAtLeast() 读版本，
   // 它依赖生产 ota_compat.js（index.html 同样先加载它）。
   run("ota_compat.js");
@@ -178,6 +185,9 @@ globalThis.__host = {
   normalizeAlias,
   aliasTooLong,
   aliasKeyAction,
+  applyAlias,
+  saveAlias,
+  syncAliasRenameButton,
   resetDefaultsGate,
   renderResetDefaults,
   resetDefaultsConfirmText,

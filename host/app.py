@@ -1904,8 +1904,10 @@ def device_alias(dev_id: str) -> str:
         cfg = _config["devices"].get(dev_id)
         if not isinstance(cfg, dict):
             return ""
-    alias = cfg.get("alias")
-    return alias.strip() if isinstance(alias, str) else ""
+        # WS-744 nit: read the value inside the same lock that found the
+        # entry — a concurrent save can swap the dict between the two reads.
+        alias = cfg.get("alias")
+        return alias.strip() if isinstance(alias, str) else ""
 
 
 def device_display_name(dev_id: str, name: str = "") -> str:
@@ -6301,7 +6303,13 @@ def api_device_alias(dev_id):
     if not isinstance(data, dict):
         data = {}
     raw = data.get("alias", "")
-    alias = (raw if isinstance(raw, str) else str(raw or "")).strip()
+    # WS-744 nit: a non-string (``true``, ``123``) is a malformed request, not
+    # something to coerce — ``str(True)`` would silently store "True" as the
+    # deck's name.  Reject before touching the archive.
+    if not isinstance(raw, str):
+        return jsonify({"ok": False,
+                        **_err(t("error.alias_invalid"))}), 400
+    alias = raw.strip()
     if len(alias) > ALIAS_MAX_CHARS:
         return jsonify({"ok": False,
                         **_err(t("error.alias_too_long", limit=ALIAS_MAX_CHARS))}), 400
