@@ -975,6 +975,8 @@ async function pollStatus() {
     // WS-707：休眠按钮的第一条门控就是「已连接」，断开后必须立刻置灰，
     // 不能沿用上一次的可用态。
     renderSleepNow();
+    // WS-753：选中的设备 / 连接状态 / 配网状态变了，恢复默认按钮跟着重算。
+    renderResetDefaults();
     // WS-732：配网期间设备必然显示「未连接」，但这几颗按钮的置灰理由是配网，
     // 不是「设备坏了」——统一写一条 title，避免用户去查供电。
     renderPortalNote();
@@ -2626,6 +2628,8 @@ function renderDeviceMeta() {
   renderReadStatus();
   // 运行状态卡片（采样请求由 selectDevice / 重连 / 刷新 / 打开设备页触发）。
   renderSysinfo();
+  // WS-753：「恢复默认」的门控依赖当前草稿的 chip（未知时置灰）。
+  renderResetDefaults();
 }
 
 /* ---------------- WS-740 设备别名（hero 原地重命名） ----------------
@@ -4986,6 +4990,11 @@ async function init() {
     };
   }
   $("#btnPing").onclick = () => devAction("ping", t("ui.ping_sent"));
+  // WS-753：恢复默认只改本机草稿；确认后由「应用配置」下发。
+  const resetDefaultsBtn = $("#btnResetDefaults");
+  if (resetDefaultsBtn) {
+    resetDefaultsBtn.onclick = () => requestResetDefaults();
+  }
   // 手动刷新运行状态（等待设备回 SYS: 行，不弹 toast）。
   $("#btnSysRefresh").onclick = async () => {
     const btn = $("#btnSysRefresh");
@@ -5419,6 +5428,8 @@ function applyOtaLock() {
   renderSleepNow();
   // WS-732：同上——OTA 结束不能顺手点亮「配网中」那颗按钮。
   applyPortalLock();
+  // WS-753：恢复默认按钮同时受 OTA / 配网 / 芯片未知门控，统一重算一次。
+  renderResetDefaults();
 }
 
 /* WS-732: 配网中的按钮门控。
@@ -5459,6 +5470,8 @@ function applyPortalLock() {
   // 「现在休眠」的门控自己判 otaBusy / 未连接 / 版本，配网时补一条更准确的
   // 原因（见 sleepNowGate），并且 OTA 结束后同样要重算。
   renderSleepNow();
+  // WS-753：恢复默认按钮同样在配网中不可用，理由与其它设备动作一致。
+  renderResetDefaults();
 }
 
 /** 按键页标题下的一行提示：配网中看到的是上次存档。 */
@@ -5469,6 +5482,201 @@ function renderPortalNote() {
   const text = window.PortalState.keysNote(dev);
   el.textContent = text;
   el.hidden = !text;
+}
+
+/* ---------------- WS-753：恢复默认设备设置 ----------------
+ *
+ * 只改本机草稿：默认值全部来自后端 /api/device/<id>/reset-defaults，JS 里
+ * 没有第二份引脚/键码表（否则两份默认值迟早漂移）。用户确认后写回
+ * state.cfg 并 markDirty()，500 ms 自动保存接管；下发仍要用户点「应用配置」。
+ */
+const RESET_FIELD_ORDER = ["pins", "keys", "layout", "encoder_mode",
+  "encoder_inverted", "gesture_enabled", "sleep"];
+
+/** 能不能点「恢复默认设备设置…」；不能时返回 i18n key 作原因。 */
+function resetDefaultsGate() {
+  if (!state.selected || !state.cfg) {
+    return { ok: false, reason: "ui.reset_defaults_gate_no_device" };
+  }
+  if (otaBusy()) return { ok: false, reason: "ui.locked_ota" };
+  // WS-732：配网中连 CFG: 都发不出去，恢复后也应用不了，先置灰。
+  if (portalBlocked(state.selected)) {
+    return { ok: false, reason: "ui.portal_action_title" };
+  }
+  // 芯片未知时拒绝，绝不按 ESP32 猜：C3 的 0–8 与经典 ESP32 的
+  // 13,12,… 完全不同，猜错等于把一台好设备写成不响应。
+  if (!String((state.cfg || {}).chip || "").trim()) {
+    return { ok: false, reason: "ui.reset_defaults_gate_chip" };
+  }
+  return { ok: true, reason: "" };
+}
+
+/** 重绘按钮与置灰原因；OTA / 配网 / 选设备 / 刷新设备信息后都要调一次。 */
+function renderResetDefaults() {
+  const btn = $("#btnResetDefaults");
+  if (!btn) return;
+  const gate = resetDefaultsGate();
+  btn.disabled = !gate.ok;
+  btn.title = gate.ok ? "" : t(gate.reason);
+}
+
+/** 引脚数组 → "0, 1, 2, …"；空值不占位。 */
+function resetPinsText(pins) {
+  const list = (Array.isArray(pins) ? pins : [])
+    .filter((v) => v !== null && v !== undefined && v !== "");
+  return list.length ? list.join(", ") : t("ui.reset_defaults_empty");
+}
+
+/** 前 count 个输入的键名 → "F13–F22"（连续 F 键才压成区间）。 */
+function resetKeyLabels(keys, count) {
+  const labels = (Array.isArray(keys) ? keys : []).slice(0, count)
+    .map((k) => (k && typeof k.label === "string" ? k.label.trim() : ""));
+  if (!labels.length) return t("ui.reset_defaults_empty");
+  const nums = labels.map((label) => {
+    const m = /^F(\d+)$/.exec(label);
+    return m ? Number(m[1]) : null;
+  });
+  const consecutive = nums.every((n, i) => n !== null && (i === 0 || n === nums[i - 1] + 1));
+  if (consecutive && labels.length > 1) {
+    return `${labels[0]}–${labels[labels.length - 1]}`;
+  }
+  if (consecutive && labels.length === 1) return labels[0];
+  return labels.filter(Boolean).join(", ") || t("ui.reset_defaults_empty");
+}
+
+/** 前 count 个输入里有没有修饰键（确认框要说明「修饰键清零」）。 */
+function resetKeyMods(keys, count) {
+  return (Array.isArray(keys) ? keys : []).slice(0, count)
+    .some((k) => k && Number(k.mods || 0) !== 0);
+}
+
+/** 一个恢复项在某一侧（当前 / 默认）的可读值。 */
+function resetFieldValue(field, cfg, count) {
+  const c = cfg || {};
+  switch (field) {
+    case "pins":
+      return resetPinsText(c.pins);
+    case "keys":
+      return resetKeyLabels(c.keys, count);
+    case "layout":
+      return cfgLayout(c) === LAYOUT_12KEY
+        ? t("ui.layout_12key_name") : t("ui.layout_encoder_name");
+    case "encoder_mode": {
+      const mode = Number(((c.encoder || {}).mode));
+      const item = ENCODER_MODES.find((m) => m.id === mode) || ENCODER_MODES[0];
+      return modeName(item);
+    }
+    case "encoder_inverted":
+      return c.encoder && c.encoder.inverted
+        ? t("ui.encoder_dir_inverted") : t("ui.encoder_dir_default");
+    case "gesture_enabled":
+      return c.gesture_enabled === false
+        ? t("ui.reset_defaults_off") : t("ui.reset_defaults_on");
+    case "sleep": {
+      const sleep = c.sleep || {};
+      if (sleep.enabled === false) return t("ui.reset_defaults_off");
+      const minutes = Number(sleep.minutes) || 5;
+      return t("ui.reset_defaults_sleep_on", { minutes });
+    }
+    default:
+      return "";
+  }
+}
+
+/**
+ * 确认框正文：只列后端说「会变」的项，逐项「当前值 → 默认值」。
+ * 12 键、自定义引脚、当前离线各追加一条警告；不改任何状态。
+ */
+function resetDefaultsConfirmText(preview, before) {
+  const after = (preview && preview.cfg) || {};
+  const old = before || {};
+  const twelve = cfgLayout(old) === LAYOUT_12KEY;
+  const count = twelve ? INPUT_COUNT_12KEY : INPUT_COUNT_ENCODER;
+  const changed = Array.isArray(preview && preview.changed) ? preview.changed : [];
+  const lines = RESET_FIELD_ORDER.filter((f) => changed.indexOf(f) >= 0)
+    .map((f) => {
+      let to = resetFieldValue(f, after, count);
+      if (f === "keys" && resetKeyMods(old.keys, count)) {
+        to += t("ui.reset_defaults_mods_note");
+      }
+      return t("ui.reset_defaults_line", {
+        label: t("ui.reset_defaults_field_" + f),
+        from: resetFieldValue(f, old, count),
+        to,
+      });
+    });
+  let text = t("ui.reset_defaults_confirm", {
+    chip: after.chip || old.chip || "",
+    fields: lines.join("\n"),
+  });
+  if (twelve) text += t("ui.reset_defaults_warn_12key");
+  if (!sameJson(old.pins, after.pins)) text += t("ui.reset_defaults_warn_pins");
+  if (!state.selectedConnected) text += t("ui.reset_defaults_offline");
+  return text;
+}
+
+/** 把后端返回的草稿写回界面，交给现有的 500 ms 自动保存。 */
+function applyResetDefaultsCfg(devId, cfg) {
+  state.cfg = cfg;
+  const b = bucketFor(devId);
+  b.cfg = cfg;
+  renderKeys();
+  renderEncoder();
+  renderPins();
+  renderDeviceMeta();
+  renderCfgStatus();
+  // 布局/引脚变了：可唤醒输入与引脚规则要按新值重算（后端同一份规则）。
+  validatePins();
+  markDirty();
+}
+
+/**
+ * 点按钮：后端预览（不落盘）→ 确认框 → 真正写本机存档 → 只改草稿。
+ * 全程不发 CFG:；设备与草稿在 await 之间被切换时直接放弃，不串档。
+ */
+async function requestResetDefaults() {
+  if (!state.selected) return;
+  const gate = resetDefaultsGate();
+  if (!gate.ok) {
+    toast(t(gate.reason), "bad");
+    return;
+  }
+  const devId = state.selected;
+  const before = snapshotCfg(state.cfg);
+  const url = `/api/device/${encodeURIComponent(devId)}/reset-defaults`;
+  let preview;
+  try {
+    preview = await api(url, {
+      method: "POST",
+      body: JSON.stringify({ preview: true }),
+    });
+  } catch (e) {
+    toast(e.error_code === "chip_unknown"
+      ? t("ui.reset_defaults_gate_chip") : (e.message || String(e)), "bad");
+    return;
+  }
+  if (state.selected !== devId) return;
+  if (preview.already_default) {
+    // 已经是默认：只关框，不改草稿、不写日志。
+    window.confirm(t("ui.reset_defaults_noop"));
+    return;
+  }
+  if (!window.confirm(resetDefaultsConfirmText(preview, before))) return;
+  let result;
+  try {
+    result = await api(url, { method: "POST", body: JSON.stringify({}) });
+  } catch (e) {
+    toast(e.error_code === "chip_unknown"
+      ? t("ui.reset_defaults_gate_chip") : (e.message || String(e)), "bad");
+    return;
+  }
+  if (state.selected !== devId) return;
+  if (result.already_default) {
+    toast(t("ui.reset_defaults_noop"));
+    return;
+  }
+  applyResetDefaultsCfg(devId, result.cfg);
+  toast(t("ui.reset_defaults_done"), "ok");
 }
 
 async function pollOta() {

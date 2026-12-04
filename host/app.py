@@ -1913,6 +1913,85 @@ def new_device_cfg(chip: str = "ESP32", name: str = "") -> dict:
     }
 
 
+# --- WS-753: restore the shipped device-side defaults ----------------------
+# Only these fields are device-side. Everything else in an archive (actions,
+# macros, alias, name, trusted, chip, tz, firmware / capability flags) belongs
+# to the user or to a probe result and must survive a reset byte for byte.
+RESET_DEFAULT_FIELDS = ("pins", "keys", "layout", "encoder_mode",
+                        "encoder_inverted", "gesture_enabled", "sleep")
+
+
+def reset_device_defaults(cfg: dict, chip: str) -> list:
+    """Replace the device-side fields of ``cfg`` with the chip defaults.
+
+    Mutates ``cfg`` in place and returns the list of changed field names, in
+    ``RESET_DEFAULT_FIELDS`` order (empty = already on the defaults). The
+    defaults come from ``new_device_cfg()`` — the one table ``/api/defaults``
+    already feeds the preview, so the host never grows a second copy.
+
+    ``keys`` always keeps its 12 entries: the tail two are the 12-key layout's
+    codes (F23/F24), and truncating them would silently drop their actions.
+    Only ``code`` / ``label`` / ``mods`` are rewritten; ``action`` is untouched.
+    """
+    defaults = new_device_cfg(chip)
+    changed = []
+
+    if list(cfg.get("pins") or []) != list(defaults["pins"]):
+        changed.append("pins")
+    cfg["pins"] = list(defaults["pins"])
+
+    keys = cfg.get("keys")
+    if not isinstance(keys, list):
+        keys = cfg["keys"] = []
+    while len(keys) < INPUT_COUNT_12KEY:
+        keys.append({})
+    keys_changed = False
+    for i in range(INPUT_COUNT_12KEY):
+        item = keys[i] if isinstance(keys[i], dict) else {}
+        default = defaults["keys"][i]
+        if (item.get("code") != default["code"]
+                or item.get("label") != default["label"]
+                or _mask_of(item) != default["mods"]):
+            keys_changed = True
+        item["code"] = default["code"]
+        item["label"] = default["label"]
+        item["mods"] = default["mods"]
+        # A malformed entry (or one grown by ensure_key_items) has no action
+        # yet; the shape every other reader expects is the default one.
+        item.setdefault("action",
+                        {"type": "none", "value": "", "macro": []})
+        keys[i] = item
+    if keys_changed:
+        changed.append("keys")
+
+    if layout_of(cfg) != LAYOUT_ENCODER:
+        changed.append("layout")
+    cfg["layout"] = LAYOUT_ENCODER
+
+    encoder = cfg.get("encoder")
+    if not isinstance(encoder, dict):
+        encoder = cfg["encoder"] = {}
+    if encoder.get("mode") != defaults["encoder"]["mode"]:
+        changed.append("encoder_mode")
+    if bool(encoder.get("inverted")) != bool(defaults["encoder"]["inverted"]):
+        changed.append("encoder_inverted")
+    encoder["mode"] = defaults["encoder"]["mode"]
+    encoder["inverted"] = defaults["encoder"]["inverted"]
+    # WS-389: rotation actions are host-side and are deliberately kept.
+    encoder.setdefault("actions", copy.deepcopy(defaults["encoder"]["actions"]))
+
+    if bool(cfg.get("gesture_enabled", True)) != defaults["gesture_enabled"]:
+        changed.append("gesture_enabled")
+    cfg["gesture_enabled"] = defaults["gesture_enabled"]
+
+    if not isinstance(cfg.get("sleep"), dict) or \
+            cfg.get("sleep") != defaults["sleep"]:
+        changed.append("sleep")
+    cfg["sleep"] = copy.deepcopy(defaults["sleep"])
+
+    return changed
+
+
 def device_cfg(dev_id: str, chip: str = "", name: str = "") -> dict:
     """Return (creating if necessary) the per-device configuration."""
     with _lock:
@@ -6208,6 +6287,51 @@ def api_device_alias(dev_id):
             return jsonify({"ok": False,
                             **_err(t("error.alias_save_failed"))}), 500
     return jsonify({"ok": True, "alias": alias})
+
+
+@app.route("/api/device/<dev_id>/reset-defaults", methods=["POST"])
+def api_device_reset_defaults(dev_id):
+    """WS-753: load the shipped device-side defaults into this host's archive.
+
+    This is a *draft* operation: nothing is sent to the deck, and the user
+    still has to press 「应用配置」. ``{"preview": true}`` computes the same
+    answer on a deep copy without saving, so the confirmation dialog can show
+    「current → default」 and a cancel leaves config.json byte-identical.
+
+    ``chip`` is required. Falling back to ESP32 would write ESP32 pin numbers
+    onto a C3 (or the reverse) — the one failure mode that looks exactly like
+    a dead deck.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    preview = data.get("preview") is True
+
+    with _lock:
+        live = _config["devices"].get(dev_id)
+        if not isinstance(live, dict):
+            return jsonify({"ok": False, "error": "chip_unknown",
+                            "error_code": "chip_unknown"}), 400
+        chip = live.get("chip")
+        if not isinstance(chip, str) or not chip.strip():
+            return jsonify({"ok": False, "error": "chip_unknown",
+                            "error_code": "chip_unknown"}), 400
+        chip = chip.strip()
+        cfg = copy.deepcopy(live) if preview else live
+        before = None if preview else copy.deepcopy(live)
+        changed = reset_device_defaults(cfg, chip)
+        already = not changed
+        if not preview and not already:
+            if not save_config():
+                cfg.clear()
+                cfg.update(before)
+                return jsonify({"ok": False,
+                                **_err(t("error.reset_defaults_save_failed"))}), 500
+
+    if not preview and not already:
+        add_event("cfg", t("log.reset_defaults"), dev_id, "info")
+    return jsonify({"ok": True, "cfg": cfg, "changed": changed,
+                    "already_default": already})
 
 
 @app.route("/api/device/<dev_id>/sysinfo", methods=["POST"])

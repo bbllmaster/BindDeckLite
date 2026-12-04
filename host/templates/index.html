@@ -393,8 +393,10 @@
             <div class="btn-row">
               <button class="btn danger" id="btnPortal" data-i18n="ui.enter_portal">进入配网模式</button>
               <button class="btn danger" id="btnReboot" data-i18n="ui.reboot_device">重启设备</button>
+              <button class="btn danger" id="btnResetDefaults" data-i18n="ui.reset_defaults">恢复默认设备设置…</button>
             </div>
             <p class="muted small"><span data-i18n="ui.portal_hint_a">配网模式会开热点</span> <code>BindDeckLite-XXXX</code><span data-i18n="ui.portal_hint_b">，浏览器打开</span> <code>http://192.168.4.1</code> <span data-i18n="ui.portal_hint_c">可配 WiFi / OTA。长按编码器约 1 秒退出；此操作可逆。</span></p>
+            <p class="muted small" id="resetDefaultsHint" data-i18n="ui.reset_defaults_hint">按芯片恢复引脚 / 键码 / 布局 / 编码器 / 休眠；上位机动作与宏保留。只改本机草稿，确认后点「应用配置」才写进设备。</p>
           </div>
         </div>
       </details>
