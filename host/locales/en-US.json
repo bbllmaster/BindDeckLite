@@ -350,6 +350,7 @@
   "keys.move_down": "Move down",
   "keys.move_up": "Move up",
   "keys.paste_placeholder": "Text to paste (never written to the log)",
+  "keys.punct_group": "Punctuation / symbols",
   "keys.running_hint": "The action is running; stopping takes effect after the current step.",
   "keys.special_group": "Special",
   "keys.step_app": "App app:",

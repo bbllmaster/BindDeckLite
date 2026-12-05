@@ -740,6 +740,23 @@ KEY_CODES = [
 KEY_CODES += [(chr(c), c) for c in range(ord("A"), ord("Z") + 1)]
 KEY_CODES += [(chr(c), c) for c in range(ord("0"), ord("9") + 1)]
 
+# --- WS-775: punctuation / symbol keys ------------------------------------
+# The firmware already sends every ASCII usage 0x20–0x7E (see ASCII_MAP in
+# src/nimble_hid.cpp), so these are plain keyboard usages: no capability
+# probe, no media segment, and CFG:KEYS' 0..255 rule accepts them unchanged.
+# Only the unshifted symbols get an entry — a shifted character is expressed
+# as "Shift + base key" (Shift + ``=`` = ``+``), which keeps one entry per
+# physical key. Order is the US keyboard, left to right; the UI renders them
+# as their own group after the media keys, so this table stays the single
+# source for the dropdown, the label lookup and backups.
+PUNCT_KEYS = [
+    ("`", 96), ("-", 45), ("=", 61),
+    ("[", 91), ("]", 93), ("\\", 92),
+    (";", 59), ("'", 39),
+    (",", 44), (".", 46), ("/", 47),
+]
+KEY_CODES += PUNCT_KEYS
+
 # --- WS-661: media keys ---------------------------------------------------
 # A media key is a consumer-control usage, not a keyboard usage, so it gets its
 # own value segment: ``MEDIA_CODE_BASE + usage`` (256 + usage). 0..255 stay
@@ -8398,6 +8415,11 @@ def api_keycodes():
                     # offset). The dropdown groups by ``code >= media_base``,
                     # so the constant exists once, on the server.
                     "media_base": MEDIA_CODE_BASE,
+                    # WS-775: the punctuation group's codes in display order.
+                    # Additive field: an older backend simply omits it and the
+                    # dropdown renders no such group. ``keys`` above already
+                    # carries the labels, so the front end only needs the set.
+                    "punct": [code for _label, code in PUNCT_KEYS],
                     # WS-546: modifiers in display order (Ctrl -> Shift -> Alt
                     # -> Win). The drawer and the summary both render from this
                     # list, so the order exists exactly once.

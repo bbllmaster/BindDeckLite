@@ -350,6 +350,7 @@
   "keys.move_down": "下移",
   "keys.move_up": "上移",
   "keys.paste_placeholder": "要粘贴的文本（不会写入日志）",
+  "keys.punct_group": "标点与符号",
   "keys.running_hint": "动作执行中；停止会在当前步骤结束后生效。",
   "keys.special_group": "特殊",
   "keys.step_app": "程序 app:",
