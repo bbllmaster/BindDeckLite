@@ -1193,3 +1193,104 @@ test("WS-724：同设备重开抽屉时空目录会覆盖旧草稿", async () =>
   assert.equal(host.state.cfg.keys[2].action.cwd, undefined,
                "空 cwd 也要写进草稿，否则旧草稿会在切回命令时复活");
 });
+
+/* ---------------- 用例：WS-775 标点与符号 ---------------- */
+
+// 服务器 /api/keycodes 的 punct（顺序即下拉顺序），label 就是字符本身。
+const PUNCT_CODES = [96, 45, 61, 91, 93, 92, 59, 39, 44, 46, 47];
+const PUNCT_LABELS = {
+  96: "`", 45: "-", 61: "=", 91: "[", 93: "]", 92: "\\",
+  59: ";", 39: "'", 44: ",", 46: ".", 47: "/",
+};
+
+/** 按服务端表顺序补上符号项（键盘码 → 符号 → 媒体 → 特殊 0）。 */
+function withPunct(host) {
+  const punct = PUNCT_CODES.map((code) => ({ code, label: PUNCT_LABELS[code] }));
+  const before = host.state.keycodes.filter((k) => k.code !== 0 && k.code < 256);
+  const media = host.state.keycodes.filter((k) => k.code >= 256);
+  const zero = host.state.keycodes.filter((k) => k.code === 0);
+  host.state.keycodes = before.concat(punct, media, zero);
+  host.state.punct = PUNCT_CODES.slice();
+}
+
+test("WS-775：punct 存在时渲染「标点与符号」组，位置在媒体组之后、特殊组之前", async () => {
+  const { host, sandbox } = await loadApp();
+  withMedia(host);
+  withPunct(host);
+  host.state.cfg = { media_supported: true, mods_supported: true };
+
+  const html = sandbox.keyOptions(240);
+  assert.match(html, /<optgroup data-group="punct" label="标点与符号">/,
+    "符号组要有自己的分组名与 data-group");
+  const mediaAt = html.indexOf('data-group="media"');
+  const punctAt = html.indexOf('data-group="punct"');
+  const specialAt = html.indexOf('data-group="special"');
+  assert.ok(mediaAt > 0 && punctAt > mediaAt && specialAt > punctAt,
+    "顺序必须是 普通 → 媒体 → 标点与符号 → 特殊");
+
+  // 组内 11 项一个不少，且按服务端顺序。
+  const group = html.slice(punctAt, html.indexOf("</optgroup>", punctAt));
+  const values = [...group.matchAll(/value="(\d+)"/g)].map((m) => Number(m[1]));
+  assert.deepEqual(values, PUNCT_CODES, "符号组条目与顺序必须来自 punct 列表");
+
+  // 选中符号时仍能在组内选中（不会退回第一项）。
+  assert.match(sandbox.keyOptions(91), /value="91" selected/);
+});
+
+test("WS-775：符号组从普通段取出，普通与媒体两组的条目和顺序不变", async () => {
+  const { host, sandbox } = await loadApp();
+  withMedia(host);
+  host.state.cfg = { media_supported: true, mods_supported: true };
+
+  const before = sandbox.keyOptions(240);
+  withPunct(host);
+  const after = sandbox.keyOptions(240);
+
+  const plain = (html) => html.split("<optgroup")[0];
+  assert.equal(plain(after), plain(before),
+    "普通段必须还是原来那 12 个 F13–F24，位置与顺序不变");
+  const media = (html) => {
+    const at = html.indexOf('data-group="media"');
+    return html.slice(at, html.indexOf("</optgroup>", at));
+  };
+  assert.equal(media(after), media(before), "媒体组的条目和顺序也不能被动过");
+});
+
+test("WS-775：旧后端没有 punct 字段时整组不渲染，界面与改动前一致", async () => {
+  const { host, sandbox } = await loadApp();
+  // loadApp() 的 /api/keycodes 桩不含 punct —— 正是旧后端的样子。
+  // （state 在 vm 沙箱里，跨 realm 的数组不能 deepStrictEqual，只看长度。）
+  assert.equal(host.state.punct.length, 0);
+  const html = sandbox.keyOptions(240);
+  assert.doesNotMatch(html, /data-group="punct"/, "没有 punct 就不能出现空组/新组");
+  assert.doesNotMatch(html, /标点与符号/);
+  // 每个键码仍然只出现一次，顺序不变。
+  const values = [...html.matchAll(/value="(\d+)"/g)].map((m) => Number(m[1]));
+  assert.deepEqual(values, [240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 0]);
+});
+
+test("WS-775：切语言时符号组的分组名按 data-group 重写", async () => {
+  const { host, sandbox, registry } = await loadApp();
+  withMedia(host);
+  withPunct(host);
+  const cfg = makeCfg(10);
+  cfg.media_supported = true;
+  cfg.mods_supported = true;
+  host.state.cfg = cfg;
+  host.renderKeys();
+  host.openKeyDrawer(0);
+
+  assert.match(registry["#keyDrawerBody"][0].innerHTML, /data-group="punct"/,
+    "抽屉里的下拉要真的有这个组，下面的属性重写才有意义");
+  const punctOg = makeEl('optgroup[data-group="punct"]');
+  punctOg.label = "标点与符号";
+  registry['#kdHid optgroup[data-group="punct"]'] = [punctOg];
+
+  const en = JSON.parse(
+    readFileSync(new URL("../locales/en-US.json", STATIC_DIR), "utf8"));
+  sandbox.i18n.setMessages(en, "en-US");
+  host.retranslateKeyDrawer();
+
+  assert.equal(punctOg.label, "Punctuation / symbols",
+    "optgroup 的 label 是属性，data-i18n 改不到，必须按 data-group 重写");
+});

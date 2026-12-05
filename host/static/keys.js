@@ -23,16 +23,30 @@ function mediaSupported() {
   return (state.cfg || {}).media_supported === true;
 }
 
+/** WS-775：标点与符号键码（服务器 /api/keycodes 的 punct）。
+ *  旧后端没有该字段时返回空集合 —— 新分组整组不渲染，行为与改动前一致。
+ *  统一转成字符串再比较：键码来自 JSON，可能是数字，也可能是 selected 的字符串。 */
+function punctCodes() {
+  const list = Array.isArray(state.punct) ? state.punct : [];
+  return new Set(list.map((c) => String(c)));
+}
+
 function keyOptions(selected) {
   // 键码 0 = 「不发键」，单独收进「特殊」分组，普通键码的顺序不变。
   // WS-661：媒体键（>= 256）收进「媒体键」分组，排在普通键之后、「特殊」
   // 之前；设备未确认支持时不列出来（旧固件下发会被截成键盘键）。
   // 已经选中媒体键时至少保留那一项，否则下拉会退回第一项、显示成 F13。
+  // WS-775：标点与符号（服务器 punct 列表，全是 0..255 的键盘 usage）从
+  // 「普通」段取出，单独一组放在媒体组之后、特殊组之前；旧后端没有 punct
+  // 字段时集合为空，整组不渲染，界面与改动前完全一致。
   const opt = (k) =>
     `<option value="${k.code}" ${String(k.code) === String(selected) ? "selected" : ""}>${k.label}</option>`;
   const base = mediaBase();
-  const normal = state.keycodes.filter((k) => k.code !== 0 && k.code < base);
+  const punct = punctCodes();
+  const normal = state.keycodes.filter(
+    (k) => k.code !== 0 && k.code < base && !punct.has(String(k.code)));
   const media = state.keycodes.filter((k) => k.code >= base);
+  const punctItems = state.keycodes.filter((k) => punct.has(String(k.code)));
   const special = state.keycodes.filter((k) => k.code === 0);
   let html = normal.map(opt).join("");
   const shownMedia = mediaSupported()
@@ -40,6 +54,9 @@ function keyOptions(selected) {
     : media.filter((k) => String(k.code) === String(selected));
   if (shownMedia.length) {
     html += `<optgroup data-group="media" label="${t("keys.media_group")}">${shownMedia.map(opt).join("")}</optgroup>`;
+  }
+  if (punctItems.length) {
+    html += `<optgroup data-group="punct" label="${t("keys.punct_group")}">${punctItems.map(opt).join("")}</optgroup>`;
   }
   if (special.length) {
     html += `<optgroup data-group="special" label="${t("keys.special_group")}">${special.map(opt).join("")}</optgroup>`;
@@ -652,6 +669,9 @@ function retranslateKeyDrawer() {
   // 媒体组排在前面时会把「特殊」写到媒体组上，两组一起错位。
   const mo = $('#kdHid optgroup[data-group="media"]');
   if (mo) mo.label = t("keys.media_group");
+  // WS-775：符号组的 label 同样是属性，切语言要按 data-group 单独重写。
+  const po = $('#kdHid optgroup[data-group="punct"]');
+  if (po) po.label = t("keys.punct_group");
   const so = $('#kdHid optgroup[data-group="special"]');
   if (so) so.label = t("keys.special_group");
   // 「无上位机动作」的说明是 JS 拼的 innerHTML（locale 内含 <p> 包裹），

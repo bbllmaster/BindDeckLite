@@ -95,6 +95,9 @@ const state = {
   // WS-661: 媒体键码段起点（= 256，/api/keycodes 的 media_base）。键码 >= 它
   // 属于媒体键（256 + consumer usage），下拉按它分组。
   mediaBase: 256,
+  // WS-775: 标点与符号组的键码（/api/keycodes 的 punct）。旧后端没有该字段，
+  // 保持空数组即整组不渲染。
+  punct: [],
   // WS-546: 修饰键定义（bit / id / label），顺序由服务器给出（Ctrl→Shift→Alt→Win）。
   modDefs: [],
   logSeq: 0,
@@ -4758,9 +4761,13 @@ async function init() {
     state.keycodes = k.keys;
     state.modDefs = k.mods || [];
     state.mediaBase = Number(k.media_base) || 256;
+    // WS-775: additive field; an older backend omits it and the group is not
+    // rendered at all (same dropdown as before).
+    state.punct = Array.isArray(k.punct) ? k.punct : [];
   } catch (_) {
     state.keycodes = [];
     state.modDefs = [];
+    state.punct = [];
   }
   const remembered = localStorage.getItem("binddecklite.device");
   if (remembered) state.selected = remembered;
