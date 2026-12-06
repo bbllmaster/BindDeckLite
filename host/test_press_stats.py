@@ -117,7 +117,8 @@ def test_valid_index_eleven_is_counted():
         f"BTN:{DEV}:12",
         f"BTN:{DEV}:",
         f"BTN:{DEV}:1_0",
-        f"BTN:{DEV}:１２",  # 全角 12：isdigit() 为真但越界
+        f"BTN:{DEV}:１２",  # 全角 12：不是 ASCII 数字
+        "BTN:dev:²",  # isdigit() 为真但 int() 会抛，必须安全返回 -1
         f"BTN:{DEV}:999",
     ],
 )
@@ -136,7 +137,7 @@ def test_parse_btn_index_accepts_only_plain_decimal_in_range():
     assert app._parse_btn_index(f"BTN:{DEV}:11") == 11
     assert app._parse_btn_index(f"BTN:{DEV}: 3 ") == 3
     for bad in ("BTN:", f"BTN:{DEV}", f"BTN:{DEV}:", f"BTN:{DEV}:x",
-                f"BTN:{DEV}:12", f"BTN:{DEV}:-1"):
+                f"BTN:{DEV}:12", f"BTN:{DEV}:-1", "BTN:dev:²"):
         assert app._parse_btn_index(bad) == -1
 
 

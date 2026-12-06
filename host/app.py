@@ -2768,7 +2768,9 @@ def _parse_btn_index(line: str) -> int:
     if len(parts) < 3:
         return -1
     raw = parts[2].strip()
-    if not raw.isdigit():
+    # isascii() 不能省：``"²".isdigit()`` 为真但 ``int("²")`` 会抛，畸形行
+    # 会从「不计数」升级成把 BLE 回调打挂。
+    if not (raw.isascii() and raw.isdigit()):
         return -1
     idx = int(raw)
     return idx if 0 <= idx < INPUT_COUNT_12KEY else -1
