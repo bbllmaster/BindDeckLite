@@ -348,7 +348,13 @@ function refreshKeyCard(idx) {
   if (actEl) actEl.textContent = keyActionSummary(item.action);
   // 悬停看全文：行内只放得下程序名 / 首词，完整路径与命令行放这里。
   // 网址的 userinfo 与 query、宏正文在 keyActionTitle 里已经摘掉，title 也不泄露。
-  if (mainEl) mainEl.title = keyActionTitle(item.action);
+  if (mainEl) {
+    mainEl.title = keyActionTitle(item.action);
+    // WS-782：按键自检会往 title 追加「本次已按 N 次」。基准文案必须跟着
+    // 摘要一起更新，否则改完动作后 title 还停在上一版摘要上。
+    mainEl.dataset.baseTitle = mainEl.title;
+    if (typeof applyKeySelfTitle === "function") applyKeySelfTitle(card);
+  }
   const noAction = !item.action || (item.action.type || "none") === "none";
   card.dataset.noaction = noAction ? "1" : "0";
   if (typeof setCardRunning === "function") setCardRunning(card, undefined, undefined);

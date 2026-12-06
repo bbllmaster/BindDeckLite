@@ -99,7 +99,22 @@
           <h2 data-i18n="ui.keys_title">按键映射</h2>
           <p data-i18n="ui.keys_intro">每个按键发送一个 HID 键码；可另外指定上位机动作（宏 / 启动程序 / 命令）。</p>
         </div>
-        <span class="hint" id="keyHint" data-i18n="ui.input_count_10">共 10 个输入</span>
+        <div class="keys-head-side">
+          <span class="hint" id="keyHint" data-i18n="ui.input_count_10">共 10 个输入</span>
+          <!-- WS-782：按键自检。累计次数来自 /api/status 的 press_stats，跟同一条
+               1.2 s 轮询；「清零」只在前端记基线，不发请求、不写设备。样式复用
+               编码器自检的 .enc-self-*，窄屏允许换行。 -->
+          <div class="enc-self key-self" id="keySelfCheck" hidden>
+            <span class="enc-self-counts">
+              <span class="enc-self-label" data-i18n="ui.key_self_session">本次会话</span>
+              <span class="enc-self-num" id="keySelfCount">0/0</span>
+            </span>
+            <span class="enc-self-recent" id="keySelfRecent"></span>
+            <button class="enc-self-clear" id="btnKeySelfClear" type="button"
+                    data-i18n="ui.key_self_clear"
+                    data-i18n-title="ui.key_self_clear_title">清零</button>
+          </div>
+        </div>
       </div>
       <!-- WS-732：配网期间这里显示的是本机存档，不是设备当前值。文案由
            static/portal_state.js 判定，没有配网记录时整行隐藏。 -->
@@ -785,6 +800,7 @@
 <script src="/static/device_row.js"></script>
 <script src="/static/portal_state.js"></script>
 <script src="/static/encoder_stats.js"></script>
+<script src="/static/press_stats.js"></script>
 <script src="/static/actions_io_preview.js"></script>
 <script src="/static/ota_compat.js"></script>
 <script src="/static/keys.js"></script>
