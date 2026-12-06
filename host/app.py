@@ -132,6 +132,12 @@ _last_press = {}          # dev_id -> (index, timestamp)
 # the one the firmware already sends (it applies CFG:ENCDIR before emitting
 # ``ENC:``), so nothing here flips it a second time.
 _enc_stats = {}
+# WS-782: per-device, per-input press counters for the key-page self-check.
+# dev_id -> {"counts": {idx: n}, "last_index": idx, "at": timestamp}
+# Session only: never persisted, never sent to the device, never part of dirty /
+# reconcile. Keys 0..11 are counted regardless of the current layout, so
+# switching 12-key -> 10-input keeps the two extra counters for later.
+_press_stats = {}
 _action_running = {}      # (dev_id, idx) -> {"started", "token", "thread", "cancel"}; WS-359/360, WS-495
 _action_token_seq = 0     # bumped under _lock, one token per claim
 # WS-389: encoder rotation actions share the same preemption model as keys, but
@@ -2749,6 +2755,74 @@ def _enc_stats_snapshot() -> dict:
     }
 
 
+def _parse_btn_index(line: str) -> int:
+    """WS-782: strict index for one ``BTN:<devId>:<idx>`` line.
+
+    Anything that is not a plain decimal 0..11 returns ``-1``. This is
+    deliberately narrower than ``int(raw)``: a short line (``BTN:``) used to
+    default to 0, so a malformed frame flashed key 1 and even ran its action —
+    the exact "the deck says a key I never pressed" confusion the self-check is
+    meant to rule out. ``BTN:id:abc`` already became -1; keep that.
+    """
+    parts = line.split(":")
+    if len(parts) < 3:
+        return -1
+    raw = parts[2].strip()
+    # isascii() 不能省：``"²".isdigit()`` 为真但 ``int("²")`` 会抛，畸形行
+    # 会从「不计数」升级成把 BLE 回调打挂。
+    if not (raw.isascii() and raw.isdigit()):
+        return -1
+    idx = int(raw)
+    return idx if 0 <= idx < INPUT_COUNT_12KEY else -1
+
+
+def _record_key_press(dev_id: str, idx: int, now: float = None):
+    """WS-782: count one valid key press for the key-page self-check.
+
+    Called from the same place that writes ``_last_press``. Invalid indexes are
+    filtered here as well as at the parser, so no caller can smuggle a -1 in
+    and have it land in ``counts`` as key 0.
+    """
+    if idx < 0 or idx >= INPUT_COUNT_12KEY:
+        return
+    now = time.time() if now is None else now
+    with _lock:
+        stats = _press_stats.get(dev_id)
+        if stats is None:
+            stats = _press_stats[dev_id] = {"counts": {}, "last_index": idx,
+                                            "at": now}
+        counts = stats["counts"]
+        counts[idx] = counts.get(idx, 0) + 1
+        stats["last_index"] = idx
+        stats["at"] = now
+
+
+def _press_stats_snapshot() -> dict:
+    """WS-782: ``/api/status`` shape — counts / total / last index / age.
+
+    Devices that have a local config but no press yet get an entry with
+    ``age: None`` and ``last_index: None``: the bar then shows "0/N" from the
+    first second instead of only appearing after the first key press. A device
+    that is not in either table is simply absent; the browser treats that as
+    "no presses yet" (like ``encoder_stats`` does).
+    """
+    now = time.time()
+    with _lock:
+        stats = {
+            dev_id: {
+                "counts": {str(idx): int(n) for idx, n in values["counts"].items()},
+                "total": sum(values["counts"].values()),
+                "last_index": values["last_index"],
+                "age": round(now - values["at"], 2),
+            }
+            for dev_id, values in _press_stats.items()
+        }
+        for dev_id in _config.get("devices", {}):
+            stats.setdefault(dev_id, {"counts": {}, "total": 0,
+                                      "last_index": None, "age": None})
+    return stats
+
+
 def _on_line(dev_id: str, line: str):
     dev_id = dev_id or ""
 
@@ -2757,15 +2831,10 @@ def _on_line(dev_id: str, line: str):
         window = _apply_windows.get(dev_id)
 
     if line.startswith("BTN:"):
-        parts = line.split(":")
-        idx = 0
-        if len(parts) >= 3:
-            try:
-                idx = int(parts[2])
-            except ValueError:
-                idx = -1
+        idx = _parse_btn_index(line)
         with _lock:
             _last_press[dev_id] = (idx, time.time())
+        _record_key_press(dev_id, idx)
         with _lock:
             cfg_now = _config["devices"].get(dev_id)
         add_event("key", _input_label(cfg_now, idx), dev_id)
@@ -5913,6 +5982,9 @@ def api_status():
         # WS-641: additive — session CW/CCW counters for the encoder self-check.
         # Old front-ends ignore it; a missing field keeps the bar hidden.
         "encoder_stats": _enc_stats_snapshot(),
+        # WS-782: additive — per-input press counts for the key self-check.
+        # Same rule: old front-ends ignore it, a missing field hides the bar.
+        "press_stats": _press_stats_snapshot(),
         # WS-359: additive field — old front-ends simply ignore it.
         "running": _running_snapshot(),
         # WS-389: additive — encoder rotation actions executing, per direction.

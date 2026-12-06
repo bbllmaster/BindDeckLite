@@ -129,6 +129,11 @@ const state = {
   encoderStats: null,
   // WS-641：dev_id -> {cw, ccw, at}，「清零」只记前端基线（不发请求）。
   encBaseline: {},
+  // WS-782：dev_id -> {counts, total, last_index, age}，按键自检的原始计数。
+  // null = 旧后端没有该字段，自检条保持隐藏（不能显示成「按过 0 次」）。
+  pressStats: null,
+  // WS-782：dev_id -> {0..11: n}，「清零」只记前端基线（不发请求）。
+  keyBaseline: {},
   readStatus: {},     // dev_id -> {at, fields, ok}，来源 /api/status 的 read 字段
   // WS-512：本次会话里成功从设备读取过的设备。下发确认用它避免重复骚扰；
   // 它不同于 trusted（trusted 会落盘，会话读取只活在内存）。
@@ -922,6 +927,9 @@ async function pollStatus() {
     // 自检条隐藏（不能把「后端不支持」渲染成「转过 0 次」）。
     state.encoderStats =
       s.encoder_stats && typeof s.encoder_stats === "object" ? s.encoder_stats : null;
+    // WS-782：按键自检的累计次数。同样以「字段缺失」区分旧后端，隐藏整条。
+    state.pressStats =
+      s.press_stats && typeof s.press_stats === "object" ? s.press_stats : null;
     // the server remembers the last read-back per device, so the
     // device page keeps showing "上次读取" across a page reload.
     state.devices.forEach((d) => {
@@ -993,6 +1001,8 @@ async function pollStatus() {
     applyEncoderRunningState();
     // WS-641：自检条跟同一条轮询走 —— 没有额外的 fetch / setInterval。
     renderEncoderSelfCheck();
+    // WS-782：按键自检条与行状态走同一条轮询，不加定时器。
+    renderKeySelfCheck();
     // 弹窗开着时，连接/OTA 状态变化要实时反映到固件区块（WS-577 验收 9）。
     const updateModal = $("#updateModal");
     if (updateModal && !updateModal.hidden) renderUpdateFw();
@@ -1360,6 +1370,8 @@ function renderKeys() {
   }
   if (typeof syncKeySelection === "function") syncKeySelection();
   applyRunningState();
+  // WS-782：网格重建后要把自检的行状态（空心 / 实心 + title）重新贴回去。
+  renderKeySelfCheck();
 }
 
 /* ---------- 执行中态 + 停止入口 ----------
@@ -1937,6 +1949,146 @@ function clearEncoderSelfCheck() {
   state.encBaseline[devId] = window.EncoderStats.makeBaseline(
     encoderStatsFor(devId), Date.now() / 1000);
   renderEncoderSelfCheck();
+}
+
+/* ---------------- key self-check (WS-782) ---------------- */
+
+/** 这台设备的原始按键计数；没有记录（还没按过）返回 null。 */
+function pressStatsFor(devId) {
+  const table = state.pressStats;
+  return table && devId ? table[devId] || null : null;
+}
+
+/** 当前选中设备是否连着（未选中 / 预览都算断开，自检条转灰）。 */
+function keySelfConnected() {
+  const dev = state.devices.find((d) => d.dev_id === state.selected);
+  return !!(dev && dev.connected);
+}
+
+/** 0.3 / 2 / 12 这样的秒数，去掉无意义的 .0；>10 s 只保留整数。 */
+function fmtKeyAge(age) {
+  const n = Number(age) || 0;
+  return (n < 10 ? n.toFixed(1) : String(Math.round(n))).replace(/\.0$/, "");
+}
+
+/**
+ * 画按键自检条：左「已触发 X/N」/ 中「最近」/ 右「清零」。
+ *
+ * 判定口径在 `PressStats.view()`（纯函数，Node 测试直接 import）；这里只做
+ * 显隐、文案与把行状态贴到网格上。旧后端没有 `press_stats` 时整条隐藏 ——
+ * 显示一个永远 0 的计数比不显示更容易让人以为「按键没接通」。
+ */
+function renderKeySelfCheck() {
+  const box = $("#keySelfCheck");
+  if (!box) return;
+  // 页面与脚本版本不一致（浏览器缓存了旧 index.html）时模块可能不在：
+  // 整条隐藏，并清掉已贴的行状态，不能影响按键页其余部分。
+  if (!window.PressStats) {
+    box.hidden = true;
+    clearKeyRowStates();
+    return;
+  }
+  const view = window.PressStats.view({
+    stats: state.pressStats,
+    devId: state.selected,
+    total: inputCount(),
+    baseline: state.selected ? state.keyBaseline[state.selected] : null,
+    connected: keySelfConnected(),
+  });
+  box.hidden = !view.available;
+  if (!view.available) {
+    clearKeyRowStates();
+    return;
+  }
+
+  box.classList.toggle("is-offline", view.frozen);
+  const countEl = $("#keySelfCount");
+  if (countEl) {
+    countEl.textContent = t("ui.key_self_count", {
+      done: view.triggered,
+      total: view.total,
+    });
+  }
+
+  const recent = $("#keySelfRecent");
+  if (recent) {
+    if (view.frozen) {
+      recent.textContent = t("ui.key_self_paused");
+    } else if (view.last) {
+      recent.textContent = t("ui.key_self_recent", {
+        key: inputTitle(view.last.index),
+        age: fmtKeyAge(view.last.age),
+      });
+    } else {
+      // 清零后 / 还没按过：保持空，不挂一句「最近 0 秒前」的假回执。
+      recent.textContent = "";
+    }
+  }
+
+  const btn = $("#btnKeySelfClear");
+  if (btn) {
+    btn.disabled = !state.selected || view.frozen;
+    btn.onclick = clearKeySelfCheck;
+  }
+
+  applyKeyRowStates(view);
+}
+
+/** 把「本次按下过没有 / 按了几次」贴到每一行：空心环 / 实心点 + title 追加。 */
+function applyKeyRowStates(view) {
+  $$(".keycard").forEach((card) => {
+    const idx = parseInt(card.dataset.idx, 10);
+    const row = Number.isInteger(idx) ? view.rows[idx] : null;
+    if (!row) return;
+    const live = $(".kc-live", card);
+    // 空心 = 基线之后没按过；实心 = 按过。具体颜色在 style.css 里。
+    if (live) live.classList.toggle("unchecked", !row.seen);
+    card.classList.toggle("seen", row.seen);
+    card.dataset.selfCount = String(row.count);
+    applyKeySelfTitle(card);
+  });
+}
+
+/**
+ * 行 title = 原有摘要 + 「本次已按 N 次」。
+ *
+ * `keys.js` 每次刷新摘要都会重写 `.kc-main` 的 title，所以基准文案不在这里
+ * 猜：由写 title 的那一处同时记进 `dataset.baseTitle`，这里只做合并。
+ */
+function applyKeySelfTitle(card) {
+  const main = $(".kc-main", card);
+  if (!main) return;
+  const base = main.dataset.baseTitle !== undefined ? main.dataset.baseTitle : main.title;
+  const n = Number(card.dataset.selfCount || 0);
+  main.title = window.PressStats
+    ? window.PressStats.withCount(base, n, t("ui.key_self_times", { n }))
+    : base;
+}
+
+/** 旧后端 / 自检不可用时，把行状态与 title 还原成改动前的样子。 */
+function clearKeyRowStates() {
+  $$(".keycard").forEach((card) => {
+    const live = $(".kc-live", card);
+    if (live) live.classList.remove("unchecked");
+    card.classList.remove("seen");
+    delete card.dataset.selfCount;
+    const main = $(".kc-main", card);
+    if (main && main.dataset.baseTitle !== undefined) main.title = main.dataset.baseTitle;
+  });
+}
+
+/**
+ * 「清零」：只记一条前端基线，计数与最近就地归零。
+ *
+ * 不发 HTTP、不写 `CFG:`、不调 `markDirty()` —— 这是看数用的，不是配置；
+ * 顶栏徽标必须保持「已同步」，设备侧也不会因为点一下而多收一行命令。
+ */
+function clearKeySelfCheck() {
+  const devId = state.selected;
+  if (!devId) return;
+  const raw = pressStatsFor(devId);
+  state.keyBaseline[devId] = window.PressStats.makeBaseline(raw && raw.counts);
+  renderKeySelfCheck();
 }
 
 /* ---------------- encoder rotation actions ---------------- */

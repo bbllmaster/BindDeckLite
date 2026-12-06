@@ -644,6 +644,14 @@ textarea:focus-visible {
 .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-6); margin-bottom: var(--sp-6); }
 .panel-head h2 { font-size: var(--fs-section); margin-bottom: var(--sp-2); }
 .panel-head p { color: var(--muted); font-size: var(--fs-sm); line-height: 1.6; }
+/* WS-782：按键页右侧承载「共 N 个输入」与按键自检条。宽屏两者并排、靠右，
+   窄屏随 .panel-head 一起换行；min-width:0 让长文案在 flex 里能收缩。 */
+.keys-head-side {
+  display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2) var(--sp-4);
+  min-width: 0;
+}
 /* WS-732：配网期间按键页顶部的一行提示（琥珀色，与顶栏 / 侧栏同一信号）。
    行高固定，出现 / 消失只动一条提示行，不改变按键列表的布局节奏。 */
 .portal-note {
@@ -713,6 +721,15 @@ textarea:focus-visible {
 }
 .kc-title { grid-area: title; font-size: var(--fs-sm); font-weight: 600; min-width: 0; }
 .kc-live { grid-area: dot; width: 8px; height: 8px; border-radius: 50%; background: #2a3245; }
+/* WS-782：按键自检的行状态。空心环 = 本次（清零之后）还没按过，实心点 =
+   按过；两者都只改颜色 / 边框，不占布局，9→10 的数字变化不会推动相邻元素。
+   放在 .press 之前：0.9 s 闪烁仍然优先。 */
+.keycard .kc-live.unchecked {
+  box-sizing: border-box;
+  background: transparent;
+  border: 1px solid var(--line);
+}
+.keycard.seen .kc-live { background: var(--accent); box-shadow: 0 0 6px rgba(53, 224, 194, 0.45); }
 /* HID 键码是这一行的主信息：用 <kbd> 胶囊包起来，等宽字便于逐字核对。 */
 .kc-hid {
   grid-area: hid;
@@ -1146,6 +1163,15 @@ textarea.macro { resize: vertical; font-family: ui-monospace, Consolas, monospac
 }
 .enc-self-clear:hover { text-decoration: underline; }
 .enc-self-clear:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--r-control); }
+
+/* WS-782：按键自检条复用 .enc-self 的外观，只是它长在 page-head 里，不再带
+   卡片之间的下边距；计数文案比编码器的纯数字长，给个定宽免得 9→10 时把
+   「最近」左右推。断开 / 预览时整条转灰、清零禁用。 */
+.key-self { margin-bottom: 0; }
+.key-self .enc-self-num { min-width: 12ch; text-align: left; }
+.key-self.is-offline .enc-self-num,
+.key-self.is-offline .enc-self-label { color: var(--muted); }
+.enc-self-clear:disabled { color: var(--muted); cursor: not-allowed; text-decoration: none; }
 
 /* 当前模式的说明：5 段只放名字，描述集中在这里读。 */
 .enc-mode-desc {
