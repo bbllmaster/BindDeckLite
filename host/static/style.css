@@ -1811,6 +1811,8 @@ body.modal-open .main { overflow: hidden; }
 }
 .ota-rows .k { color: var(--muted); }
 .ota-rows .v { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+/* WS-788：芯片行不匹配时才标红，unknown 仍是普通文字（只提示、不阻断）。 */
+.ota-rows .v.bad { color: var(--danger); }
 .ota-check-state { font-size: var(--fs-sm); color: var(--muted); }
 .ota-check-state.ok { color: var(--ok); }
 .ota-check-state.bad { color: var(--danger); }
