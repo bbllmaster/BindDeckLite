@@ -6803,9 +6803,75 @@ def _ota_slot_cap(fw: dict) -> int:
 # though the hash is present). A merged whole-flash image starts with the
 # bootloader, so offset 0x20 is NOT the app descriptor (0xABCD5432); that is
 # the reliable app-only test.
-def _ota_validate_image(file_data: bytes, slot_cap: int) -> str:
+
+# WS-788: esp_image_header_t.chip_id (offset 12, uint16 LE) → chip name.
+# A wrong-chip image is burned into the OTA slot, rejected at boot and rolled
+# back; the old window then reports "version unchanged", which reads like a
+# successful upgrade. Comparing the image header against the device's
+# ``fw.chip`` (from VERSION:) catches that before 1-3 minutes of BLE transfer.
+_OTA_CHIP_NAMES = {
+    0x0000: "ESP32",
+    0x0002: "ESP32-S2",
+    0x0005: "ESP32-C3",
+    0x0009: "ESP32-S3",
+    0x000C: "ESP32-C2",
+}
+# Chip name → release asset prefix, used in the "download this instead" hint.
+_OTA_CHIP_PREFIX = {
+    "ESP32": "ota_binddecklite_esp32_",
+    "ESP32-C3": "ota_binddecklite_c3_",
+    "ESP32-S2": "ota_binddecklite_s2_",
+    "ESP32-S3": "ota_binddecklite_s3_",
+    "ESP32-C2": "ota_binddecklite_c2_",
+}
+# Device FW_CHIP says "ESP32"/"C3"; archives may carry the full name.
+_OTA_CHIP_ALIASES = {
+    "ESP32": "ESP32",
+    "C3": "ESP32-C3",
+    "ESP32-C3": "ESP32-C3",
+    "ESP32C3": "ESP32-C3",
+    "C2": "ESP32-C2",
+    "ESP32-C2": "ESP32-C2",
+    "ESP32C2": "ESP32-C2",
+    "S2": "ESP32-S2",
+    "ESP32-S2": "ESP32-S2",
+    "ESP32S2": "ESP32-S2",
+    "S3": "ESP32-S3",
+    "ESP32-S3": "ESP32-S3",
+    "ESP32S3": "ESP32-S3",
+}
+
+
+def _ota_chip_name(raw) -> str:
+    """Normalize a chip string to the canonical name ("" when unknown)."""
+    key = re.sub(r"[\s_]+", "-", str(raw or "").strip().upper())
+    return _OTA_CHIP_ALIASES.get(key, "")
+
+
+def _ota_image_chip_id(file_data: bytes):
+    """Raw chip_id from the app image header (None when the header is short)."""
+    if len(file_data) < 24:
+        return None
+    return int.from_bytes(file_data[12:14], "little")
+
+
+def _ota_image_chip(file_data: bytes) -> str:
+    """Chip name from the app image header ("" when too short or unknown)."""
+    chip_id = _ota_image_chip_id(file_data)
+    return _OTA_CHIP_NAMES.get(chip_id, "") if chip_id is not None else ""
+
+
+def _ota_validate_image(file_data: bytes, slot_cap: int,
+                        target_chip: str | None = None) -> str:
     """Return "" if *file_data* is a valid app-only OTA image that fits the
-    target slot, otherwise a user-facing, actionable error string."""
+    target slot, otherwise a user-facing, actionable error string.
+
+    ``target_chip`` is the target device's ``fw.chip`` (from VERSION:). When
+    empty (old front-end / never connected) the chip gate is skipped, so the
+    existing behaviour is unchanged. When it is known, a different known chip
+    is a mismatch and an image header id outside the known table is refused
+    too; only an unknown *device* chip skips the gate (nothing to compare).
+    """
     n = len(file_data)
     if n < 0x30:
         return t("error.ota_too_small")
@@ -6854,6 +6920,25 @@ def _ota_validate_image(file_data: bytes, slot_cap: int) -> str:
             return t("error.ota_size_short") % (n, core_len)
         if n > core_len + 16:
             return t("error.ota_size_suspect") % core_len
+
+    # WS-788: the second gate — a wrong-chip image must not be pushed even
+    # when the request bypasses the wizard. When the device chip is unknown
+    # there is nothing to compare against, so the gate is skipped; when it is
+    # known, an image header id outside the known table is blocked as well
+    # (a rare chip is cheaper to refuse than a wrong-image push that reverts).
+    if target_chip:
+        device_name = _ota_chip_name(target_chip)
+        if device_name:
+            image_name = _ota_image_chip(file_data)
+            prefix = _OTA_CHIP_PREFIX.get(device_name, "ota_binddecklite_")
+            if not image_name:
+                # n >= 0x30 above, so the 24-byte header is always present here.
+                return t("error.ota_chip_unknown",
+                         hex="0x%04X" % _ota_image_chip_id(file_data),
+                         device=device_name, prefix=prefix)
+            if image_name != device_name:
+                return t("error.ota_chip_mismatch",
+                         image=image_name, device=device_name, prefix=prefix)
 
     if n > slot_cap:
         if slot_cap >= 1024 * 1024:
@@ -6933,7 +7018,7 @@ def _ota_current_fw(dev_id: str) -> dict:
         cfg = _config["devices"].get(dev_id) or {}
     fw = cfg.get("fw") or {}
     return {"version": fw.get("version", ""), "build": fw.get("build", ""),
-            "flash": fw.get("flash", 0)}
+            "flash": fw.get("flash", 0), "chip": fw.get("chip", "")}
 
 
 def _ota_is_connected(dev_id: str) -> bool:
@@ -7138,9 +7223,9 @@ def api_ota(dev_id):
     slot_cap = _ota_slot_cap(fw)
     if slot_cap <= 0:
         return jsonify({"ok": False, **_err(t("error.ota_no_app1"))}), 400
-    img_err = _ota_validate_image(file_data, slot_cap)
+    img_err = _ota_validate_image(file_data, slot_cap, fw.get("chip", ""))
     if img_err:
-        return jsonify({"ok": False, "error": img_err}), 400
+        return jsonify({"ok": False, **_err(img_err)}), 400
 
     with _ota_lock:
         existing = _ota_windows.get(dev_id)
@@ -8052,7 +8137,7 @@ def _fw_update_worker(dev_id, variant, entry, fw):
             _phase("error", error=t("error.fw_no_app1_short"),
                    error_code="E_NO_SLOT")
             return
-        img_err = _ota_validate_image(file_data, slot_cap)
+        img_err = _ota_validate_image(file_data, slot_cap, fw.get("chip", ""))
         if img_err:
             _phase("error", error=img_err, error_code="E_BAD_IMAGE")
             return

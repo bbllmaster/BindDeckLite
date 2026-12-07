@@ -531,6 +531,8 @@
           <span class="k" data-i18n="ui.file_name">文件名</span><span class="v" id="otaCheckName">—</span>
           <span class="k" data-i18n="ui.file_size">大小</span><span class="v" id="otaCheckSize">—</span>
           <span class="k">SHA256</span><span class="v mono" id="otaCheckSha" data-i18n="ui.calculating">计算中…</span>
+          <!-- WS-788：镜像头 chip_id 与当前设备 fw.chip 的比对（第四行）。 -->
+          <span class="k" data-i18n="ui.chip">芯片</span><span class="v" id="otaCheckChip">—</span>
         </div>
         <!-- WS-684：目标固件不支持媒体键时，先点名受影响的输入并要求显式勾选。
              data-state 取 ok / block / unknown；ok 时整块隐藏，与今天一致。 -->
@@ -803,6 +805,7 @@
 <script src="/static/press_stats.js"></script>
 <script src="/static/actions_io_preview.js"></script>
 <script src="/static/ota_compat.js"></script>
+<script src="/static/ota_chip.js"></script>
 <script src="/static/keys.js"></script>
 <script src="/static/app.js"></script>
 </body>
