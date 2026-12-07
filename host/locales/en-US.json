@@ -127,6 +127,7 @@
   "error.ota_busy_task": "This device is already being updated; do not submit again",
   "error.ota_busy_updating": "The device is being updated; update the host after it finishes",
   "error.ota_chip_mismatch": "This is a {image} firmware package, but the current device is {device}; download {prefix}* instead",
+  "error.ota_chip_unknown": "Cannot confirm that this chip ({hex}) matches the current device {device}, so the upgrade was blocked; check that you downloaded {prefix}*",
   "error.ota_empty_file": "The file is empty",
   "error.ota_end_failed": "The device failed to write/activate; retry",
   "error.ota_end_failed_detail": "Device write/activate failed (end_failed: {detail}){guidance}",

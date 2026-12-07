@@ -127,6 +127,7 @@
   "error.ota_busy_task": "该设备正在 OTA 中，请勿重复提交",
   "error.ota_busy_updating": "设备正在升级，完成后再更新上位机",
   "error.ota_chip_mismatch": "这是 {image} 的固件包，当前设备是 {device}；请下载 {prefix}*",
+  "error.ota_chip_unknown": "无法确认这颗芯片（{hex}）是否匹配当前设备 {device}，已阻止升级；请确认下载的是 {prefix}*",
   "error.ota_empty_file": "文件为空",
   "error.ota_end_failed": "设备写入/激活失败，请重试",
   "error.ota_end_failed_detail": "设备写入/激活失败（end_failed: {detail}）{guidance}",

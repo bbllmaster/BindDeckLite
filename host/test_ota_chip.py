@@ -22,8 +22,9 @@ What is pinned here
     unchanged behaviour;
   * C3 4 MB and C3 16 MB both pass (same chip_id; capacity stays with the
     existing slot check);
-  * unknown chip_id / unknown device chip -> not blocked (only "cannot
-    confirm" upstream);
+  * unknown device chip -> not blocked (nothing to compare);
+  * an image chip_id outside the known table on a *known* device -> blocked
+    with ``error.ota_chip_unknown`` (rare chip vs. wrong-image push);
   * ESP32-S2 (0x0002) vs ESP32 -> mismatch, not "same family".
 
 Run:  cd host && python -m pytest test_ota_chip.py -q
@@ -103,15 +104,30 @@ def test_c3_4mb_and_16mb_packages_both_pass():
     assert app._ota_validate_image(img, app._ota_slot_cap({"flash": 16384}), "C3") == ""
 
 
-def test_unknown_image_chip_id_is_not_blocked():
-    """Only a *known* mismatch blocks; an unknown id is left to the device."""
-    assert app._ota_validate_image(make_image(CHIP_UNKNOWN), SLOT_4MB, "ESP32") == ""
+def test_unknown_image_chip_id_is_blocked_when_device_chip_is_known():
+    """A known device + an image header id outside the table -> refuse.
+
+    Blocking a rare chip is cheaper than pushing a wrong image that boots,
+    fails, rolls back and reports "version unchanged".
+    """
+    err = app._ota_validate_image(make_image(CHIP_UNKNOWN), SLOT_4MB, "ESP32")
+    assert err, "an unknown image chip_id on a known device must be refused"
+    assert getattr(err, "code", "") == "error.ota_chip_unknown"
+    assert "0x0013" in str(err)
+    assert "ESP32" in str(err)
+    assert "ota_binddecklite_esp32_" in str(err)
 
 
 def test_unknown_device_chip_is_not_blocked():
     img = make_image(CHIP_ESP32)
     assert app._ota_validate_image(img, SLOT_4MB, "ESP32-S9") == ""
     assert app._ota_validate_image(img, SLOT_4MB, "  ") == ""
+
+
+def test_unknown_device_chip_skips_even_an_unknown_image_chip_id():
+    """Nothing to compare against: refuse only when the device chip is known."""
+    assert app._ota_validate_image(make_image(CHIP_UNKNOWN), SLOT_4MB, "") == ""
+    assert app._ota_validate_image(make_image(CHIP_UNKNOWN), SLOT_4MB, None) == ""
 
 
 def test_alias_spellings_compare_by_canonical_chip():

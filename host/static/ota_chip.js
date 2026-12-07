@@ -16,8 +16,9 @@
  * 生产代码本身。
  *
  * 边界：
- *   - `chip_id` 只认已知表；表外 id 拼成 `0x0013` 这样的原始十六进制，判
- *     unknown，只提示不阻断 —— 少见芯片不该被一条前端判定挡死。
+ *   - `chip_id` 只认已知表；表外 id 拼成 `0x0013` 这样的原始十六进制。设备
+ *     芯片已知时它判 `block`（写错芯片的代价高于挡住一个少见芯片），设备
+ *     芯片本身未知时只提示、不阻断（没有可比对象，不能误伤合法升级）。
  *   - 设备芯片只取 `fw.chip`（`VERSION:` 上报），不拿随便哪个 `chip`
  *     字段兜底；缺失一律 unknown，绝不按 "ESP32" 猜（否则未存档的 C3
  *     会被当成 ESP32，把合法升级挡掉）。
@@ -117,16 +118,22 @@
    *
    * @param {{id:number|null, known:boolean, name:string, hex:string}|null} imageChip
    * @param {string} deviceChip 设备 `fw.chip` 原值（空串 = 未知）
-   * @returns {{level:"ok"|"mismatch"|"unknown", reason:string,
+   * @returns {{level:"ok"|"mismatch"|"unknown", block:boolean, reason:string,
    *            imageId:number|null, imageKnown:boolean, imageName:string,
    *            imageHex:string, deviceName:string, deviceKnown:boolean,
    *            prefix:string}}
+   *
+   * `block` 是界面唯一门控：只有「能比出结论、且结论不对」才挡。
+   *   设备芯片未知        → false（无法比对，不能误伤合法升级）；
+   *   镜像 id 表外 + 设备已知 → true（宁可挡住少见芯片，也不白推错包）；
+   *   已知且不同（含 S2 与 ESP32）→ true。
    */
   function otaChipMatch(imageChip, deviceChip) {
     const img = imageChip || {};
     const deviceName = normalizeChipName(deviceChip);
     const out = {
       level: "unknown",
+      block: false,
       reason: "",
       imageId: typeof img.id === "number" ? img.id : null,
       imageKnown: !!img.known,
@@ -138,6 +145,7 @@
     };
     if (!out.imageKnown) {
       out.reason = "image";
+      out.block = out.deviceKnown;
       return out;
     }
     if (!out.deviceKnown) {
@@ -150,6 +158,7 @@
     }
     out.level = "mismatch";
     out.reason = "chip";
+    out.block = true;
     return out;
   }
 

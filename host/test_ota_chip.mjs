@@ -98,21 +98,38 @@ test("otaChipMatch: S2 包 × ESP32 设备 → mismatch（不是同族就放行�
   assert.equal(m.imageName, "ESP32-S2");
 });
 
-test("otaChipMatch: 未知 chip_id → unknown（不判 mismatch）", () => {
+test("otaChipMatch: 未知 chip_id + 设备已知 → block（原始 id 挡住）", () => {
   const m = otaChipMatch(otaImageChip(imageBuffer(CHIP_ID.unknown)), "ESP32");
   assert.equal(m.level, "unknown");
   assert.equal(m.reason, "image");
   assert.equal(m.imageHex, "0x0013");
+  assert.equal(m.block, true, "设备芯片已知时表外 id 必须挡住");
 });
 
-test("otaChipMatch: 设备芯片为空 → unknown，绝不按 ESP32 猜", () => {
+test("otaChipMatch: 设备芯片为空 → unknown 且不阻断，绝不按 ESP32 猜", () => {
   const c3 = otaImageChip(imageBuffer(CHIP_ID.c3));
   for (const raw of ["", null, undefined, "  ", "who-knows"]) {
     const m = otaChipMatch(c3, raw);
     assert.equal(m.level, "unknown", String(raw));
     assert.equal(m.reason, "device");
     assert.equal(m.deviceKnown, false);
+    assert.equal(m.block, false, "没有可比对象，不能误伤合法升级");
   }
+  // 设备未知时，连表外镜像 id 也不阻断。
+  assert.equal(otaChipMatch(otaImageChip(imageBuffer(CHIP_ID.unknown)), "").block, false);
+});
+
+test("otaChipMatch: block 三态（mismatch / 镜像未知 / 设备未知）", () => {
+  const c3 = otaImageChip(imageBuffer(CHIP_ID.c3));
+  const unknown = otaImageChip(imageBuffer(CHIP_ID.unknown));
+  assert.equal(otaChipMatch(c3, "ESP32").block, true, "mismatch → block");
+  assert.equal(otaChipMatch(unknown, "ESP32").block, true, "镜像 id 表外 + 设备已知 → block");
+  assert.equal(otaChipMatch(c3, "").block, false, "设备未知 → 不阻断");
+  assert.equal(otaChipMatch(c3, "C3").block, false, "ok → 不阻断");
+  // 未读数（null）与超短镜像同样按设备是否已知决定。
+  assert.equal(otaChipMatch(null, "ESP32").block, true);
+  assert.equal(otaChipMatch(otaImageChip(new Uint8Array(8).buffer), "ESP32").block, true);
+  assert.equal(otaChipMatch(null, "").block, false);
 });
 
 /* ---------------- part 2: production UI ---------------- */
@@ -314,12 +331,44 @@ test("UI: S2 镜像在 ESP32 上显示原始名并挡住", async () => {
   assert.equal(registry["#btnOtaNext"][0].disabled, true);
 });
 
-test("UI: 未知 chip_id 显示原始十六进制但不阻断", async () => {
-  const { host, registry } = await loadApp("ESP32");
+test("UI: 未知 chip_id 显示原始十六进制并挡住、零请求", async () => {
+  const { host, registry, sandbox } = await loadApp("ESP32");
   await host.handleOtaFile(fakeOtaFile("ota_binddecklite_x_v1.3.15.bin", CHIP_ID.unknown));
+
   assert.equal(registry["#otaCheckChip"][0].textContent, "0x0013 · 无法确认芯片是否匹配");
-  assert.equal(registry["#btnOtaNext"][0].disabled, false, "unknown 只提示不阻断");
-  assert.equal(registry["#otaCheckError"][0].hidden, true);
+  assert.equal(registry["#btnOtaNext"][0].disabled, true, "设备已知 + 表外 id 必须挡住");
+  const err = registry["#otaCheckError"][0];
+  assert.equal(err.hidden, false);
+  assert.match(err.textContent, /0x0013/);
+  assert.match(err.textContent, /当前设备 ESP32/);
+  assert.match(err.textContent, /ota_binddecklite_esp32_/);
+
+  const before = sandbox.__fetchCalls();
+  await host.startOta();
+  assert.equal(sandbox.__fetchCalls(), before, "被挡住时一个请求都不该发");
+  assert.equal(host.state.otaStep, "check");
+
+  registry["#btnOtaNext"][0].onclick();
+  assert.equal(host.state.otaStep, "check", "绕过按钮也进不了确认页");
+});
+
+test("UI: 镜像本身没通过校验时不叠芯片噪声", async () => {
+  const { host, registry } = await loadApp("ESP32");
+  // 文件名合规、长度够，但没有 0xE9 头 —— status 会是 invalid。
+  const bytes = new Uint8Array(0x80);
+  bytes[12] = 0x13;                        // 表外 chip_id，本可触发 block
+  await host.handleOtaFile({
+    name: "ota_binddecklite_esp32_v1.3.15.bin",
+    size: bytes.length,
+    arrayBuffer: async () => bytes.buffer,
+  });
+
+  assert.equal(host.state.ota.status, "invalid");
+  assert.equal(registry["#otaCheckChip"][0].classList.contains("bad"), false,
+    "非镜像文件不该把芯片行标红");
+  assert.doesNotMatch(registry["#otaCheckError"][0].textContent, /0x0013/,
+    "错误块只写镜像本身的问题");
+  assert.equal(registry["#btnOtaNext"][0].disabled, true);
 });
 
 test("UI: 设备芯片未知（旧固件无 FW_CHIP）→ 只提示、不阻断", async () => {
@@ -328,8 +377,10 @@ test("UI: 设备芯片未知（旧固件无 FW_CHIP）→ 只提示、不阻断"
   host.state.devices[0].fw = { version: "1.2.9" };   // 旧固件没有 chip 字段
   await host.handleOtaFile(fakeOtaFile("ota_binddecklite_c3_v1.3.15.bin", CHIP_ID.c3));
 
-  assert.equal(registry["#otaCheckChip"][0].textContent, "无法确认芯片是否匹配");
+  // 镜像名照出来，便于用户自己核对；但没有设备芯片可比，不阻断。
+  assert.equal(registry["#otaCheckChip"][0].textContent, "ESP32-C3 · 无法确认芯片是否匹配");
   assert.equal(registry["#btnOtaNext"][0].disabled, false);
+  assert.equal(registry["#otaCheckError"][0].hidden, true);
 });
 
 test("UI: 判据只认 fw.chip，不拿 state.cfg.chip 兜底", async () => {

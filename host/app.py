@@ -6848,12 +6848,17 @@ def _ota_chip_name(raw) -> str:
     return _OTA_CHIP_ALIASES.get(key, "")
 
 
+def _ota_image_chip_id(file_data: bytes):
+    """Raw chip_id from the app image header (None when the header is short)."""
+    if len(file_data) < 24:
+        return None
+    return int.from_bytes(file_data[12:14], "little")
+
+
 def _ota_image_chip(file_data: bytes) -> str:
     """Chip name from the app image header ("" when too short or unknown)."""
-    if len(file_data) < 24:
-        return ""
-    chip_id = int.from_bytes(file_data[12:14], "little")
-    return _OTA_CHIP_NAMES.get(chip_id, "")
+    chip_id = _ota_image_chip_id(file_data)
+    return _OTA_CHIP_NAMES.get(chip_id, "") if chip_id is not None else ""
 
 
 def _ota_validate_image(file_data: bytes, slot_cap: int,
@@ -6863,8 +6868,9 @@ def _ota_validate_image(file_data: bytes, slot_cap: int,
 
     ``target_chip`` is the target device's ``fw.chip`` (from VERSION:). When
     empty (old front-end / never connected) the chip gate is skipped, so the
-    existing behaviour is unchanged. Only a *known* mismatch blocks: an
-    unknown image chip_id or an unknown device chip is left to the device.
+    existing behaviour is unchanged. When it is known, a different known chip
+    is a mismatch and an image header id outside the known table is refused
+    too; only an unknown *device* chip skips the gate (nothing to compare).
     """
     n = len(file_data)
     if n < 0x30:
@@ -6916,15 +6922,23 @@ def _ota_validate_image(file_data: bytes, slot_cap: int,
             return t("error.ota_size_suspect") % core_len
 
     # WS-788: the second gate — a wrong-chip image must not be pushed even
-    # when the request bypasses the wizard. Both sides must be known, and only
-    # a real mismatch blocks; unknown ids are left to the device to reject.
+    # when the request bypasses the wizard. When the device chip is unknown
+    # there is nothing to compare against, so the gate is skipped; when it is
+    # known, an image header id outside the known table is blocked as well
+    # (a rare chip is cheaper to refuse than a wrong-image push that reverts).
     if target_chip:
         device_name = _ota_chip_name(target_chip)
-        image_name = _ota_image_chip(file_data)
-        if device_name and image_name and device_name != image_name:
-            return t("error.ota_chip_mismatch",
-                     image=image_name, device=device_name,
-                     prefix=_OTA_CHIP_PREFIX.get(device_name, "ota_binddecklite_"))
+        if device_name:
+            image_name = _ota_image_chip(file_data)
+            prefix = _OTA_CHIP_PREFIX.get(device_name, "ota_binddecklite_")
+            if not image_name:
+                # n >= 0x30 above, so the 24-byte header is always present here.
+                return t("error.ota_chip_unknown",
+                         hex="0x%04X" % _ota_image_chip_id(file_data),
+                         device=device_name, prefix=prefix)
+            if image_name != device_name:
+                return t("error.ota_chip_mismatch",
+                         image=image_name, device=device_name, prefix=prefix)
 
     if n > slot_cap:
         if slot_cap >= 1024 * 1024:

@@ -5455,19 +5455,21 @@ function otaDeviceChip() {
 function otaChipMatchForDevice(ota) {
   if (!ota || !window.OtaChip) {
     return {
-      level: "unknown", reason: "image", imageKnown: false,
+      level: "unknown", block: false, reason: "image", imageKnown: false,
       imageName: "", imageHex: "", deviceName: "", deviceKnown: false, prefix: "",
     };
   }
   return window.OtaChip.otaChipMatch(ota.imageChip, otaDeviceChip());
 }
 
-/** 第四行「芯片」的文案；error 文案单独走 error.ota_chip_mismatch。 */
+/** 第四行「芯片」的文案；error 文案单独走 error.ota_chip_*。 */
 function otaChipRowText(match) {
   if (!match || match.level === "unknown") {
     const base = t("ota.chip_unknown");
-    // 只有镜像头读不出来时才补原始 id；设备芯片未知时镜像名已经说明问题。
-    return !match || match.imageKnown ? base : (match.imageHex ? `${match.imageHex} · ${base}` : base);
+    if (!match) return base;
+    // 表外 id 补原始十六进制；设备未知但镜像已知时补镜像名，便于对照。
+    const prefix = match.imageKnown ? match.imageName : match.imageHex;
+    return prefix ? `${prefix} · ${base}` : base;
   }
   if (match.level === "mismatch") {
     return t("ota.chip_mismatch", { image: match.imageName, device: match.deviceName });
@@ -5475,11 +5477,19 @@ function otaChipRowText(match) {
   return t("ota.chip_ok", { image: match.imageName });
 }
 
-/** mismatch 的可执行错误文案：点名两边 + 应下载的包前缀。 */
+/** 会阻断升级的芯片错误文案（mismatch / 表外 id）；不阻断时为空串。 */
 function otaChipErrorText(match) {
-  if (!match || match.level !== "mismatch") return "";
-  return t("error.ota_chip_mismatch", {
-    image: match.imageName,
+  if (!match || !match.block) return "";
+  if (match.level === "mismatch") {
+    return t("error.ota_chip_mismatch", {
+      image: match.imageName,
+      device: match.deviceName,
+      prefix: match.prefix,
+    });
+  }
+  // reason === "image"：镜像头 chip_id 不在已知表，无法确认它是不是这颗芯片。
+  return t("error.ota_chip_unknown", {
+    hex: match.imageHex,
     device: match.deviceName,
     prefix: match.prefix,
   });
@@ -5578,7 +5588,7 @@ function renderOta() {
 
   let step = otaPaneStep(ota);
   // 已停在确认页却换了芯片：不能带着上一台的「通过」继续，退回校验页。
-  if (step === "confirm" && chipMatch.level === "mismatch") {
+  if (step === "confirm" && chipMatch.block) {
     state.otaStep = "check";
     step = otaPaneStep(ota);
   }
@@ -5598,21 +5608,23 @@ function renderOta() {
   $("#otaCheckState").textContent = bad
     ? t("ota.check_failed") : checking ? t("ota.checking") : t("ota.check_ok");
   $("#otaCheckState").className = "ota-check-state " + (bad ? "bad" : ota.status === "ready" ? "ok" : "");
-  // WS-788：第四行「芯片」。mismatch 标红并写可执行错误；unknown 只写提示。
+  // WS-788：第四行「芯片」。只有「能比出结论且不对」才标红并写可执行错误；
+  // 设备芯片未知时只提示。镜像本身没通过校验时不叠芯片噪声。
+  const chipBlocked = chipMatch.block && ota.status === "ready";
   const chipEl = $("#otaCheckChip");
   if (chipEl) {
     // 还在算校验和时镜像头已经读到了；显示「—」避免闪一条「无法确认」。
     chipEl.textContent = checking ? "—" : otaChipRowText(chipMatch);
-    chipEl.classList.toggle("bad", !checking && chipMatch.level === "mismatch");
+    chipEl.classList.toggle("bad", chipBlocked);
   }
-  const chipError = otaChipErrorText(chipMatch);
+  const chipError = chipBlocked ? otaChipErrorText(chipMatch) : "";
   $("#otaCheckError").hidden = !bad && !chipError;
   $("#otaCheckError").textContent = bad ? (ota.imageError || "") : chipError;
   // WS-684：目标固件不支持媒体键时，勾选前不允许进确认页。
-  // WS-788：镜像芯片与当前设备不符时同样不许进 —— 连确认页都不该到，
-  // 更不该发任何 /api/ota/ 请求。
+  // WS-788：镜像芯片与当前设备不符（或镜像 id 表外）时同样不许进 ——
+  // 连确认页都不该到，更不该发任何 /api/ota/ 请求。
   $("#btnOtaNext").disabled = ota.status !== "ready"
-    || otaRiskUnacked(ota) || chipMatch.level === "mismatch";
+    || otaRiskUnacked(ota) || chipMatch.block;
   renderOtaCompat(ota, connected);
 
   /* 3. 确认页：设备名 + 当前版本 → 新版本 + 不可断电提示 */
@@ -5625,7 +5637,7 @@ function renderOta() {
   $("#otaConfirmFile").textContent = `${ota.filename || "—"} · ${formatBytes(ota.total)}`;
   $("#otaConfirmSha").textContent = ota.sha256 || "—";
   $("#btnOtaStart").disabled = !connected || otaRiskUnacked(ota)
-    || chipMatch.level === "mismatch";
+    || chipMatch.block;
 
   /* 4. 上传 / 结果 */
   const shaLine = ota.sha256 ? ` · SHA256 ${ota.sha256}` : "";
@@ -6175,7 +6187,7 @@ function bindOtaWizard() {
   $("#btnOtaNext").onclick = () => {
     if (!state.ota || state.ota.status !== "ready" || otaRiskUnacked(state.ota)) return;
     // WS-788：按钮置灰是第一道，这里再判一次，脚本/键盘绕过也进不了确认页。
-    if (otaChipMatchForDevice(state.ota).level === "mismatch") {
+    if (otaChipMatchForDevice(state.ota).block) {
       state.otaStep = "check";
       renderOta();
       return;
@@ -6227,9 +6239,10 @@ async function startOta() {
     toast(t("ota.compat_ack_required"), "bad");
     return;
   }
-  // WS-788：芯片不符时一个 /api/ota/ 请求都不发（服务端还有第二道闸）。
+  // WS-788：芯片不符（或镜像 id 表外）时一个 /api/ota/ 请求都不发
+  //（服务端还有第二道闸）。
   const chipMatch = otaChipMatchForDevice(state.ota);
-  if (chipMatch.level === "mismatch") {
+  if (chipMatch.block) {
     state.otaStep = "check";
     renderOta();
     toast(otaChipErrorText(chipMatch), "bad");
