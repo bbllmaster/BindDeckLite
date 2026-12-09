@@ -2355,8 +2355,31 @@ async function loadSysinfo(devId) {
   return sysinfoFor(devId);
 }
 
-/** 首屏状态条：连接 / 运行时长 / 可用堆 / 固件版本，固定 4 项、唯一事实源。
- *  完整字段（复位原因 / NVS / 地址 / 采样时间 / 告警）在下方「详细信息」里。 */
+/** WiFi 状态条文案（WS-793）：三态 + 离线标注。
+ *
+ *  返回 null = 「未知」（从未收到 WIFI_INFO / 旧固件 / 超时）→ 整项隐藏。
+ *  超时绝不能渲染成「未连接」，所以「没有记录」与「明确未连接」必须分开。
+ *  SSID 原样参与拼接（不转义、不截断），只有 0.0.0.0 这种不可用地址被丢掉。 */
+function wifiStripText(info, connected) {
+  const wifi = info && info.wifi;
+  if (!wifi) return null;
+  let text;
+  if (wifi.connected) {
+    const parts = [];
+    if (wifi.ssid) parts.push(wifi.ssid);
+    if (wifi.ip && wifi.ip !== "0.0.0.0") parts.push(wifi.ip);
+    // 连上了却既没 SSID 也没 IP：同样属于「不知道」，不硬造文案。
+    if (!parts.length) return null;
+    text = parts.join(" · ");
+  } else {
+    text = t("ui.wifi_disconnected");
+  }
+  if (!connected) text += " · " + t("ui.wifi_offline_suffix");
+  return text;
+}
+
+/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / WiFi（有应答才出现），
+ *  固定事实源。完整字段（复位原因 / NVS / 地址 / 采样时间 / 告警）在下方「详细信息」里。 */
 function renderStatusStrip() {
   const conn = $("#stripConn");
   if (!conn) return;
@@ -2371,12 +2394,24 @@ function renderStatusStrip() {
   // 固件版本是设备身份的一部分：预览/未选设备时也照配置显示，读不到就是 —。
   const version = state.cfg && state.cfg.fw && state.cfg.fw.version;
   if (fw) fw.textContent = version || "—";
+  // WiFi 只认真实应答：没有记录（旧固件 / 还没采到 / 超时）就整项隐藏，
+  // 不能先渲染成「未连接」。断链时保留上次的值并追加「离线」。
+  const info = devId && !state.preview ? sysinfoFor(devId) : null;
+  const wifiText = wifiStripText(info, connected);
+  const wifiCell = $("#stripWifi");
+  const wifiVal = $("#stripWifiValue");
+  if (wifiCell) wifiCell.hidden = wifiText === null;
+  if (wifiVal) {
+    wifiVal.textContent = wifiText === null ? "—" : wifiText;
+    wifiVal.className = info && info.wifi && info.wifi.connected ? "" : "muted";
+  }
+  const strip = $("#devStatusStrip");
+  if (strip) strip.classList.toggle("wifi-hidden", wifiText === null);
   if (otaBusy()) {
     uptime.textContent = t("ui.ota_running_badge");
     heap.textContent = "—";
     return;
   }
-  const info = devId && !state.preview ? sysinfoFor(devId) : null;
   if (info && info.supported === false) {
     uptime.textContent = t("ui.fw_not_supported");
     heap.textContent = "—";

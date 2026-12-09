@@ -987,6 +987,9 @@ _read_status: dict = {}
 _sysinfo: dict = {}
 # One pending SYS:* wait per device (same cross-thread pattern as _read_windows).
 _sysinfo_windows: dict = {}
+# WS-793: one pending WIFI_INFO:* wait per device. Rides the same sample as
+# CMD:SYSINFO (see read_sysinfo); guarded by _sysinfo_lock like the rest.
+_wifi_windows: dict = {}
 # Last uptime (seconds) seen per device, for millis() wrap detection (WS-449).
 # Runtime-only, same lifetime as _sysinfo: a host restart just means the next
 # sample is a "first sample" again.
@@ -1185,6 +1188,39 @@ class SysinfoWindow:
         self._done.set()
 
     def wait(self, timeout: float) -> bool:
+        return self._done.wait(timeout)
+
+    def result(self):
+        with self._lock:
+            return self.payload
+
+
+class WifiWindow:
+    """Captures the single ``WIFI_INFO:`` answer to one ``CMD:GET_WIFI`` (WS-793).
+
+    Same cross-thread hand-over as :class:`SysinfoWindow`: the BLE line callback
+    runs on another thread than the Flask route that waits for the payload.
+    A missing answer is *not* a state — the caller keeps the previous sample
+    (or keeps hiding the item when there never was one).
+    """
+
+    def __init__(self, dev_id: str):
+        self.dev_id = dev_id
+        self.payload = None
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+
+    def on_payload(self, payload: str):
+        with self._lock:
+            # First answer wins, like SysinfoWindow: a duplicate notify must
+            # not rewrite the sample this request is already returning.
+            if self.payload is None:
+                self.payload = payload
+        self._done.set()
+
+    def wait(self, timeout: float) -> bool:
+        if timeout <= 0:
+            return self._done.is_set()
         return self._done.wait(timeout)
 
     def result(self):
@@ -2577,6 +2613,39 @@ def parse_sysinfo(payload: str) -> dict:
     return out
 
 
+# --- WS-793: WIFI_INFO line -----------------------------------------------
+# Wire format (firmware CMD:GET_WIFI branch):
+#   WIFI_INFO:<ssid>,<ip>            connected
+#   WIFI_INFO:DISCONNECTED,0.0.0.0   not connected (no SSID is sent)
+# The SSID is user-defined and may itself contain a comma, so the IP is split
+# off at the LAST comma instead of the first.
+WIFI_DISCONNECTED = "DISCONNECTED"
+WIFI_NO_IP = "0.0.0.0"
+
+
+def parse_wifi_info(payload: str):
+    """Turn the part after ``WIFI_INFO:`` into ``{connected, ssid, ip}``.
+
+    Returns ``None`` for a line this host cannot interpret (no comma, empty),
+    so the caller keeps the previous sample instead of inventing a state.
+    ``DISCONNECTED,0.0.0.0`` is the only disconnected form the firmware sends.
+    A still-connected deck that reports ``0.0.0.0`` keeps ``connected`` true
+    but loses the unusable IP; the UI then shows the SSID alone.
+    """
+    text = (payload or "").strip()
+    ssid, sep, ip = text.rpartition(",")
+    if not sep:
+        return None
+    ssid, ip = ssid.strip(), ip.strip()
+    if ssid == WIFI_DISCONNECTED and ip == WIFI_NO_IP:
+        return {"connected": False, "ssid": "", "ip": ""}
+    if ip == WIFI_NO_IP:
+        ip = ""
+    if not ssid and not ip:
+        return None
+    return {"connected": True, "ssid": ssid, "ip": ip}
+
+
 def reset_reason_text(code) -> str:
     """Chinese label for an ``esp_reset_reason()`` code, with the code in parens.
 
@@ -3148,6 +3217,14 @@ def _on_line(dev_id: str, line: str):
             win = _sysinfo_windows.get(dev_id)
         if win is not None:
             win.on_payload(line[len("SYS:"):])
+        return
+    # WS-793: the answer to CMD:GET_WIFI, requested alongside CMD:SYSINFO by
+    # the device page. Unsolicited lines are ignored quietly, like SYS:.
+    if line.startswith("WIFI_INFO:"):
+        with _sysinfo_lock:
+            wifi_win = _wifi_windows.get(dev_id)
+        if wifi_win is not None:
+            wifi_win.on_payload(line[len("WIFI_INFO:"):])
         return
     add_event("line", line, dev_id)
 
@@ -3898,34 +3975,64 @@ def read_sysinfo(dev_id: str, timeout: float = SYSINFO_TIMEOUT) -> dict:
 
     The result is cached per device in ``_sysinfo`` (memory only, never
     config.json) so a disconnect can keep showing the last real sample.
+
+    WS-793: ``CMD:GET_WIFI`` rides the same sample — no extra timer, no higher
+    polling rate. Its answer becomes ``wifi = {connected, ssid, ip, at}`` in
+    the same record. A timeout is *unknown*, never 「未连接」: the previous
+    ``wifi`` (if any) is carried over unchanged and the item stays hidden when
+    there never was one.
     """
     if not dev_id:
         return {"ok": False, "supported": None, "at": None,
                 "reason": "no_device"}
 
     window = SysinfoWindow(dev_id)
+    wifi_window = WifiWindow(dev_id)
     with _sysinfo_lock:
         _sysinfo_windows[dev_id] = window
+        _wifi_windows[dev_id] = wifi_window
+        prev = dict(_sysinfo.get(dev_id) or {})
     try:
+        deadline = time.monotonic() + timeout
         sent = send(dev_id, "CMD:SYSINFO")
         if not sent.get("sent"):
             # Nothing reached the deck: keep the previous sample, the UI adds
             # 「已断开，非实时」. Not a firmware-support statement.
             return {"ok": False, "supported": None, "at": None,
                     "reason": "disconnected"}
-        completed = window.wait(timeout)
+        # Sent back-to-back so the two answers share one deadline: a deck that
+        # answers SYSINFO in ~50 ms still leaves ~2 s for WIFI_INFO, and an old
+        # deck that ignores both costs no more than the existing timeout.
+        send(dev_id, "CMD:GET_WIFI")
+        completed = window.wait(max(0.0, deadline - time.monotonic()))
         payload = window.result()
+        wifi_window.wait(max(0.0, deadline - time.monotonic()))
+        wifi_raw = wifi_window.result()
     finally:
         with _sysinfo_lock:
             if _sysinfo_windows.get(dev_id) is window:
                 del _sysinfo_windows[dev_id]
+            if _wifi_windows.get(dev_id) is wifi_window:
+                del _wifi_windows[dev_id]
 
     at = time.time()
+    wifi = None
+    if wifi_raw is not None:
+        parsed = parse_wifi_info(wifi_raw)
+        if parsed is not None:
+            wifi = dict(parsed, at=at)
+    if wifi is None:
+        # No usable answer this round. Keep the last real one: timeout means
+        # "we do not know", which must not turn a known state into 未连接.
+        wifi = prev.get("wifi")
+
     if not completed or payload is None:
         add_event("device", t("log.sysinfo_unanswered"),
                   dev_id)
         result = {"ok": False, "supported": False, "at": at,
                   "reason": "timeout"}
+        if wifi:
+            result["wifi"] = wifi
         with _sysinfo_lock:
             _sysinfo[dev_id] = result
         return result
@@ -3933,6 +4040,8 @@ def read_sysinfo(dev_id: str, timeout: float = SYSINFO_TIMEOUT) -> dict:
     view = sysinfo_view(payload, dev_id)
     result = {"ok": True, "supported": True, "at": at, "reason": ""}
     result.update(view)
+    if wifi:
+        result["wifi"] = wifi
     with _sysinfo_lock:
         _sysinfo[dev_id] = result
     return result

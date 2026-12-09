@@ -336,7 +336,7 @@ test("自检条：计数 / 最近 / 清零零副作用 / 12 键与预览隐藏",
 
 /* ---------------- 设备页：状态条唯一事实源 ---------------- */
 
-test("状态条固定 4 项，固件版本来自配置且不只依赖连接状态", async () => {
+test("状态条固定 5 项（WiFi 有应答才出现），固件版本来自配置且不只依赖连接状态", async () => {
   const { host, registry } = await loadApp();
   host.state.cfg = makeCfg();
   host.state.devices = [{ dev_id: "t1", connected: true, address: "AA:BB:CC:DD:EE:FF" }];
@@ -360,9 +360,11 @@ test("状态条固定 4 项，固件版本来自配置且不只依赖连接状�
   assert.equal(registry["#stripFw"][0].textContent, "1.3.0");
 
   const html = readFileSync(TEMPLATE, "utf8");
-  const strip = html.match(/<div class="dev-status-strip"[\s\S]*?<\/div>\s*<!-- 详细信息/);
+  const strip = html.match(/<div class="dev-status-strip[^"]*"[\s\S]*?<\/div>\s*<!-- 详细信息/);
   assert.ok(strip, "状态条后必须紧跟「详细信息」");
-  assert.equal((strip[0].match(/<div><span/g) || []).length, 4, "状态条固定 4 项");
+  // WS-793：新增第 5 项 WiFi（id="stripWifi"，默认 hidden，旧固件不显示）。
+  assert.equal((strip[0].match(/id="strip(?:Conn|Uptime|Heap|Fw|Wifi)"/g) || []).length, 5,
+               "状态条固定 5 项（WiFi 只在有应答时出现）");
 
   // 「详细信息」只保留状态条以外的字段：不得复读运行时长 / 可用堆 / 固件版本。
   const detail = registry["#sysInfo"][0].innerHTML;

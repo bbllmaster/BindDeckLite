@@ -225,7 +225,9 @@ def test_read_sysinfo_detects_wrap_through_the_request_path(monkeypatch):
                   "uptime=5,reset=1,nvs=1,heap=98304"])
 
     def fake_send(d, cmd):
-        host_app._on_line(d, "SYS:" + next(lines))
+        # WS-793 让 GET_WIFI 搭同一趟采样；这条用例只关心 SYS: 的应答。
+        if cmd == "CMD:SYSINFO":
+            host_app._on_line(d, "SYS:" + next(lines))
         return {"sent": True, "via": ["ble"]}
 
     monkeypatch.setattr(host_app, "send", fake_send)
@@ -242,8 +244,9 @@ def test_read_sysinfo_detects_wrap_through_the_request_path(monkeypatch):
 def test_read_sysinfo_round_trip(monkeypatch):
     """The SYS: line arrives on another thread; the request must complete."""
     def fake_send(dev_id, cmd):
-        assert cmd == "CMD:SYSINFO"
-        host_app._on_line(dev_id, "SYS:" + FULL_LINE)
+        # WS-793：GET_WIFI 与 SYSINFO 同批发送，这里只回 SYS:。
+        if cmd == "CMD:SYSINFO":
+            host_app._on_line(dev_id, "SYS:" + FULL_LINE)
         return {"sent": True, "via": ["ble"]}
 
     monkeypatch.setattr(host_app, "send", fake_send)

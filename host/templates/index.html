@@ -243,12 +243,14 @@
         </div>
       </section>
 
-      <!-- 首屏状态条：唯一事实源，固定 4 项。完整字段收进下方「详细信息」。 -->
-      <div class="dev-status-strip" id="devStatusStrip">
+      <!-- 首屏状态条：唯一事实源。WiFi 项只在设备真实回报 WIFI_INFO 后出现，
+           旧固件 / 超时时整项隐藏（默认 hidden，避免首屏闪出空项）。 -->
+      <div class="dev-status-strip wifi-hidden" id="devStatusStrip">
         <div><span data-i18n="ui.strip_connection">连接</span><b id="stripConn">—</b></div>
         <div><span data-i18n="ui.strip_uptime">运行时长</span><b id="stripUptime">—</b></div>
         <div><span data-i18n="ui.strip_heap">可用空间</span><b id="stripHeap">—</b></div>
         <div><span data-i18n="ui.firmware_version">固件版本</span><b id="stripFw">—</b></div>
+        <div id="stripWifi" hidden><span data-i18n="ui.strip_wifi">WiFi</span><b id="stripWifiValue">—</b></div>
       </div>
 
       <!-- 详细信息：只放状态条之外的完整字段（复位原因 / NVS / 地址 / 采样时间 /

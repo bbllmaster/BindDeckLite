@@ -108,6 +108,9 @@ export function loadApp(opts = {}) {
     "#devAliasEditor", "#devAliasInput", "#devAliasError", "#devAliasHint",
     "#btnRenameDevice", "#btnAliasSave", "#btnAliasCancel",
     "#devName", "#devSub", "#deviceList", "#noticeCenter",
+    // WS-793: 设备页状态条（WiFi 项三态由 renderStatusStrip 写在它们身上）。
+    "#devStatusStrip", "#stripConn", "#stripUptime", "#stripHeap",
+    "#stripFw", "#stripWifi", "#stripWifiValue",
   ].forEach(reg);
 
   const sections = [
@@ -198,6 +201,9 @@ globalThis.__host = {
   resetKeyLabels,
   resetFieldValue,
   isLogExportBusy: () => logExportBusy,
+  // WS-793: WiFi 状态条三态。
+  renderStatusStrip,
+  wifiStripText,
 };
 `, sandbox, { filename: "app.js" });
 
