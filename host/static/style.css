@@ -959,6 +959,13 @@ textarea:focus-visible {
   border-radius: var(--r-control); background: var(--card);
 }
 .ms-type { flex: none; width: 132px; }
+/* WS-799：重复 / 循环的徽标（↻ ×3 / ↻ ∞）贴在行首，不换行也不撑宽行。 */
+.macro-badge {
+  flex: none; font-size: var(--fs-cap); color: var(--accent);
+  border: 1px solid rgba(53, 224, 194, 0.35);
+  background: rgba(53, 224, 194, 0.08);
+  border-radius: var(--r-pill); padding: 1px var(--sp-2); white-space: nowrap;
+}
 .ms-value { flex: 1 1 auto; min-width: 0; }
 /* WS-651：录入按钮固定宽度，输入框可伸缩 —— 375 px 窄抽屉里不得把输入框
    压到不可编辑（min-width: 0 已在 .ms-value 上）。 */
