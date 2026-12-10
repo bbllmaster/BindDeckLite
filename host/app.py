@@ -1666,11 +1666,171 @@ ACTIONS_INPUT_LIMIT = INPUT_COUNT_12KEY      # a backup never carries > 12 input
 KNOWN_ACTION_TYPES = {"none", "launch", "url", "command", "macro", "media"}
 KNOWN_MACRO_STEP_TYPES = {
     "key", "text", "paste", "delay", "wait", "url", "browser", "app",
+    # WS-799: flow steps — they act on the step that follows them.
+    "repeat", "loop",
 }
-
 
 class ActionsImportError(ValueError):
     """A user-facing (Chinese) reason why a backup file must be rejected whole."""
+
+
+# --- WS-799: repeat / loop limits ------------------------------------------
+# ``repeat`` / ``loop`` are the first macro steps that keep producing input
+# after the user walked away, so every bound lives here in one place: the
+# importer rejects anything above them and the runner re-applies them, which
+# also covers a hand-edited config.json that never went through the importer.
+MACRO_REPEAT_MAX = 1000          # one ``repeat:N`` may not send more than this
+MACRO_LOOP_MAX_STEPS = 1000      # a ``loop`` stops after this many iterations
+MACRO_LOOP_MAX_SECONDS = 30      # ... or after this much wall-clock time
+MACRO_LOOP_MIN_WAIT_MS = 50      # a loop body must pace itself at least this much
+MACRO_TOTAL_SEND_BUDGET = 5000   # worst-case sends of one whole macro
+
+# Keys a macro could leave held if it dies mid-send.  ``keyboard.send``
+# releases what it pressed, but an exception between press and release (or a
+# future hold-style step) leaves the key down — a stuck Ctrl turns every later
+# click into Ctrl+click.
+MACRO_HELD_KEYS = ("ctrl", "shift", "alt", "windows", "command")
+
+
+def _macro_repeat_value(step):
+    """The integer count of a ``repeat`` step, or ``None`` when it is invalid.
+
+    The UI stores the count as a string (``"3"``) while a hand-written config
+    may carry an int; both are accepted.  ``bool`` is deliberately not a count
+    even though Python says ``True == 1``.
+    """
+    raw = (step or {}).get("value", "")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def _macro_delay_ms(step):
+    """The millisecond value of a ``delay``/``wait`` step, or ``None``."""
+    raw = (step or {}).get("value", 0)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _macro_step_type(step) -> str:
+    return str((step or {}).get("type") or "") if isinstance(step, dict) else ""
+
+
+def _macro_loop_body(macro, index):
+    """Split the ``loop`` at *index* into its body and pacing gap.
+
+    The single definition of "what a loop repeats" — the importer and the
+    runner both call this, so a config that skips the importer is judged by
+    exactly the same rule as a backup file.
+
+    The body is the step right after ``loop``.  When that step is itself a
+    ``delay`` it is the body (a pure timer).  Otherwise the ``delay`` right
+    after it is the loop's pacing gap and belongs to the loop, so
+    ``loop / key:space / wait:500`` repeats "space, then wait 500 ms" — the
+    shape the feature was asked for.
+
+    Returns ``None`` when there is nothing to loop, else a dict with
+    ``body_index``, ``gap_index`` (``None`` when the body is the delay itself)
+    and ``wait_ms`` (``None`` when the body carries no ``delay`` at all).
+    """
+    total = len(macro)
+    body_index = index + 1
+    if body_index >= total:
+        return None
+    if _macro_step_type(macro[body_index]) == "delay":
+        return {"body_index": body_index, "gap_index": None,
+                "wait_ms": _macro_delay_ms(macro[body_index])}
+    gap_index = body_index + 1
+    if (gap_index < total
+            and _macro_step_type(macro[gap_index]) == "delay"):
+        return {"body_index": body_index, "gap_index": gap_index,
+                "wait_ms": _macro_delay_ms(macro[gap_index])}
+    return {"body_index": body_index, "gap_index": None, "wait_ms": None}
+
+
+def _validate_macro_flow(macro, where) -> None:
+    """Reject ``repeat`` / ``loop`` arrangements that are unsafe or do nothing.
+
+    Both steps act on the step that follows them.  A ``loop`` also swallows the
+    ``delay`` right after its body as the pacing gap, so
+    ``loop / key:space / wait:500`` repeats "space, then wait 500 ms" — the
+    shape the feature was asked for.
+
+    Raises ``ActionsImportError`` (reject the whole file, change nothing) for:
+    a bad or out-of-range count, a flow step at the end (nothing to repeat),
+    nesting, a loop body without a >= 50 ms wait, and a macro that uses
+    ``repeat`` / ``loop`` and whose worst-case send count exceeds
+    ``MACRO_TOTAL_SEND_BUDGET``.
+    """
+    total = len(macro)
+    worst_case = 0
+    # WS-803: the send budget exists because ``repeat`` / ``loop`` multiply a
+    # step into many sends.  A macro made only of the original 7 step types is
+    # one send per step, which was always allowed — applying the budget to it
+    # would reject a 5001-step legacy macro that imported fine before.
+    has_flow = False
+    index = 0
+    while index < total:
+        stype = _macro_step_type(macro[index])
+        step_no = index + 1
+        if stype == "repeat":
+            has_flow = True
+            count = _macro_repeat_value(macro[index])
+            if count is None or count < 1:
+                raise ActionsImportError(t(
+                    "error.actions_import_repeat_value",
+                    where=where, step=step_no))
+            if count > MACRO_REPEAT_MAX:
+                raise ActionsImportError(t(
+                    "error.actions_import_repeat_max",
+                    where=where, step=step_no, max=MACRO_REPEAT_MAX))
+            if index + 1 >= total:
+                raise ActionsImportError(t(
+                    "error.actions_import_repeat_last",
+                    where=where, step=step_no))
+            body = _macro_step_type(macro[index + 1])
+            if body in ("repeat", "loop"):
+                raise ActionsImportError(t(
+                    "error.actions_import_nested",
+                    where=where, step=step_no))
+            worst_case += count
+            index += 1
+            continue
+        if stype == "loop":
+            has_flow = True
+            if index + 1 >= total:
+                raise ActionsImportError(t(
+                    "error.actions_import_loop_last",
+                    where=where, step=step_no))
+            body = _macro_step_type(macro[index + 1])
+            if body in ("repeat", "loop"):
+                raise ActionsImportError(t(
+                    "error.actions_import_nested",
+                    where=where, step=step_no))
+            wait_ms = _macro_loop_body(macro, index)["wait_ms"]
+            if wait_ms is None or wait_ms < MACRO_LOOP_MIN_WAIT_MS:
+                # This is the gate against "loop + key:click" firing
+                # thousands of clicks a second — never soften it.  The runner
+                # re-checks it against the same helper, because the importer
+                # is not the only way a macro reaches config.json.
+                raise ActionsImportError(t(
+                    "error.actions_import_loop_no_wait",
+                    where=where, step=step_no, min=MACRO_LOOP_MIN_WAIT_MS))
+            worst_case += MACRO_LOOP_MAX_STEPS
+            index += 1
+            continue
+        worst_case += 1
+        index += 1
+    if has_flow and worst_case > MACRO_TOTAL_SEND_BUDGET:
+        raise ActionsImportError(t(
+            "error.actions_import_budget", where=where,
+            total=worst_case, budget=MACRO_TOTAL_SEND_BUDGET))
 
 
 # WS-720: Windows paths top out at 260 characters.  A longer ``cwd`` is junk
@@ -1786,6 +1946,9 @@ def _validate_action(action, where) -> dict:
             raise ActionsImportError(t(
                 "error.actions_import_bad_step", where=where,
                 step=step_no, type=stype))
+    # WS-799: repeat / loop are checked as a graph, not per step — whether a
+    # flow step is safe depends on the step after it.
+    _validate_macro_flow(macro, where)
     normalized = {"type": kind, "value": action.get("value", ""),
                   "macro": copy.deepcopy(macro)}
     # WS-720: ``cwd`` is optional and never validated against the filesystem
@@ -4257,6 +4420,15 @@ def _macro_step_text(step) -> str:
         return t("log.macro_step_paste", count=len(str(value or "")))
     if stype == "delay":
         return f"wait:{_truncate(str(value or 0))}"
+    if stype == "repeat":
+        # WS-799: the count only — the repeated step is summarised by its own
+        # line, so the summary never grows with N.
+        count = _macro_repeat_value(step)
+        return t("log.macro_step_repeat",
+                 count=count if count is not None else _truncate(str(value)))
+    if stype == "loop":
+        # The body is never echoed: it may be a ``text:`` password.
+        return t("log.macro_step_loop")
     if stype == "url":
         return f"url:{_truncate(_redact_url_userinfo(value))}"
     if not stype:
@@ -5251,6 +5423,45 @@ def _wait_url_foreground(timeout: float | None = None) -> bool:
         time.sleep(0.1)
 
 
+def _macro_release_all(kb) -> None:
+    """Best-effort release of every key a stopped macro could have left down.
+
+    WS-799 safety constraint 6: a loop can be stopped in the middle of a
+    keystroke, so the stop path must not assume the last ``send`` finished.
+
+    The real ``keyboard`` package has **no** ``release_all``
+    (``hasattr(keyboard, "release_all")`` is False), so the branch that runs in
+    production is the per-key fallback below.  A stub may provide
+    ``release_all`` — the regression uses that to observe the call.
+
+    Only the five modifiers in ``MACRO_HELD_KEYS`` need releasing: ``send``
+    presses and releases an ordinary key itself, so a plain ``key:click`` can
+    never be left down.  What can stay held is a modifier (``ctrl`` in
+    ``ctrl+alt+t``) whose release never arrived.  A future hold-style step must
+    extend ``MACRO_HELD_KEYS`` instead of relying on this loop to guess.
+
+    Failures are swallowed on purpose — releasing must never turn a clean stop
+    into an exception.
+    """
+    if kb is None:
+        return
+    release_all = getattr(kb, "release_all", None)
+    if callable(release_all):
+        try:
+            release_all()
+        except Exception:  # noqa: BLE001 — best effort
+            pass
+        return
+    release = getattr(kb, "release", None)
+    if not callable(release):
+        return
+    for key in MACRO_HELD_KEYS:
+        try:
+            release(key)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _macro_cancelled(action: dict, step: int, total: int,
                      step_type: str) -> dict:
     """Result object for a macro stopped by the user (WS-495).
@@ -5474,21 +5685,22 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
             # step that just ran and the boundary reports *that* one.
             ran_step = 0
             ran_type = ""
-            for current_step, step in enumerate(macro_steps, 1):
+
+            def _stop(result):
+                """Leave the macro without a key held down (WS-799)."""
+                _macro_release_all(kb)
+                return result
+
+            def _exec_step(step_no, step):
+                """Run one ordinary step; a cancel result, or ``None`` to go on.
+
+                Nested so it shares the browser target, the cancel event and
+                the step numbering of this one macro run.  ``repeat`` / ``loop``
+                drive it from the cursor below instead of being steps of their
+                own.
+                """
+                nonlocal browser_target, browser_used
                 st = step.get("type")
-                current_type = st or ""
-                # WS-495: stop *between* steps.  The step that is already
-                # typing keeps going (its keys are out), but nothing after
-                # it runs.
-                if cancel is not None and cancel.is_set():
-                    if ran_step:
-                        # WS-498: the step in flight, not the next one.
-                        return _macro_cancelled(action, ran_step,
-                                                total_steps, ran_type)
-                    # Nothing ran yet: the macro stopped before step 1.
-                    return _macro_cancelled(action, current_step,
-                                            total_steps, current_type)
-                ran_step, ran_type = current_step, current_type
                 if st == "key":
                     # 宏里可以写界面上的键名（PageUp / RCtrl / Tab ...），
                     # 这里统一换成 keyboard 库认识的写法。
@@ -5517,8 +5729,7 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                         while remaining > 0:
                             if cancel.is_set():
                                 return _macro_cancelled(
-                                    action, current_step, total_steps,
-                                    current_type)
+                                    action, step_no, total_steps, "delay")
                             slice_s = min(0.05, remaining)
                             time.sleep(slice_s)
                             remaining -= slice_s
@@ -5537,7 +5748,7 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                     if not app_val.strip():
                         add_event("error", t("log.macro_app_no_exe"),
                                   dev_id, "error")
-                        continue
+                        return None
                     app_exe_raw, _app_args = _parse_app_cmd(app_val)
                     if not app_exe_raw:
                         # 引号不配对（或只写了一个空的可执行文件名）：整条
@@ -5547,13 +5758,13 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                         add_event("error",
                                   t("log.macro_app_bad_cmd", reason=_app_cmd_error(app_val)),
                                   dev_id, "error")
-                        continue
+                        return None
                     app_exe = _resolve_exe(app_exe_raw)
                     if not app_exe:
                         add_event("error",
                                   t("log.macro_app_exe_missing", exe=app_exe_raw),
                                   dev_id, "error")
-                        continue
+                        return None
                     add_event("action", t("log.macro_app_starting", target=app_val), dev_id, "ok")
                     prev_hwnd = _win_foreground_hwnd()
                     proc = None
@@ -5616,15 +5827,142 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                         # the next text:/paste: steps land in the old window.
                         # Windows only; bounded by MACRO_URL_FOCUS_TIMEOUT.
                         _wait_url_foreground()
+                return None
+
+            def _cancelled_here(step_no, step_type):
+                """Boundary stop: name the step in flight, else the next one."""
+                if ran_step:
+                    return _macro_cancelled(action, ran_step, total_steps,
+                                            ran_type)
+                return _macro_cancelled(action, step_no, total_steps, step_type)
+
+            # WS-799: a cursor instead of ``for`` — repeat/loop jump the cursor
+            # back to the same body, so "how many steps ran" is no longer the
+            # same thing as "which index are we on".
+            index = 0
+            while index < total_steps:
+                step = macro_steps[index]
+                st = step.get("type")
+                current_step = index + 1
+                current_type = st or ""
+                # WS-495: stop *between* steps.  The step that is already
+                # typing keeps going (its keys are out), but nothing after it
+                # runs.  For repeat/loop this is the per-iteration boundary.
+                if cancel is not None and cancel.is_set():
+                    return _stop(_cancelled_here(current_step, current_type))
+                if st == "repeat":
+                    count = _macro_repeat_value(step)
+                    # The importer already rejected out-of-range counts; a
+                    # hand-edited config (or a config posted straight to
+                    # /api/config, which stores ``keys`` verbatim) is fixed up
+                    # here instead of trusted.  An unparsable value — the
+                    # editor leaves ``""`` when the number input is cleared —
+                    # falls back to *one* send, never to the maximum: the user
+                    # sees a red lint line, so running it a thousand times
+                    # would be the worst possible reading of "invalid".
+                    count = (1 if count is None
+                             else min(max(count, 1), MACRO_REPEAT_MAX))
+                    body_index = index + 1
+                    if body_index >= total_steps:
+                        # Only reachable from a hand-edited config: nothing to
+                        # repeat, so skip it rather than send it N times.
+                        index += 1
+                        continue
+                    body = macro_steps[body_index]
+                    body_no = body_index + 1
+                    body_type = str(body.get("type") or "")
+                    for _ in range(count):
+                        if cancel is not None and cancel.is_set():
+                            return _stop(_cancelled_here(body_no, body_type))
+                        ran_step, ran_type = body_no, body_type
+                        stopped = _exec_step(body_no, body)
+                        if stopped is not None:
+                            return _stop(stopped)
+                    index = body_index + 1
+                    continue
+                if st == "loop":
+                    spec = _macro_loop_body(macro_steps, index)
+                    if spec is None:
+                        # Only reachable from a hand-edited config: a loop at
+                        # the end has nothing to repeat, so skip it rather than
+                        # spin forever.
+                        index += 1
+                        continue
+                    body_index = spec["body_index"]
+                    body = macro_steps[body_index]
+                    body_no = body_index + 1
+                    body_type = str(body.get("type") or "")
+                    # WS-803: the second gate.  ``POST /api/config`` stores
+                    # ``keys`` verbatim and the macro editor autosaves 500 ms
+                    # after every keystroke without consulting its red lint —
+                    # so ``loop`` + ``key:click`` can reach the runner without
+                    # ever passing the importer.  Unpaced, it sent ~700 000
+                    # clicks a second.  Refuse, do not clamp: silently slowing
+                    # a config the user wrote is worse than telling them.
+                    wait_ms = spec["wait_ms"]
+                    if wait_ms is None or wait_ms < MACRO_LOOP_MIN_WAIT_MS:
+                        message = t("error.macro_loop_no_wait_runtime",
+                                    min=MACRO_LOOP_MIN_WAIT_MS)
+                        add_event("warn", message, dev_id, "warn")
+                        return _stop({"ok": False, **_err(message),
+                                      "logged": True,
+                                      "action_type": kind, "target": target})
+                    # The pacing gap is the loop's, so it runs once per
+                    # iteration and is never executed again outside the loop.
+                    gap = (macro_steps[spec["gap_index"]]
+                           if spec["gap_index"] is not None else None)
+                    gap_no = spec["gap_index"] + 1 if gap is not None else 0
+                    started_at = time.monotonic()
+                    iterations = 0
+                    while True:
+                        # WS-799 safety constraint 4: checked every iteration,
+                        # not only between macro steps.
+                        if cancel is not None and cancel.is_set():
+                            return _stop(_cancelled_here(body_no, body_type))
+                        # Safety constraint 2: whichever bound arrives first.
+                        if (iterations >= MACRO_LOOP_MAX_STEPS
+                                or time.monotonic() - started_at
+                                >= MACRO_LOOP_MAX_SECONDS):
+                            add_event(
+                                "action",
+                                t("log.macro_loop_limit",
+                                  steps=MACRO_LOOP_MAX_STEPS,
+                                  seconds=MACRO_LOOP_MAX_SECONDS),
+                                dev_id, "warn")
+                            # Automatic stop is still a stop: release keys
+                            # before the UI reports the macro as finished.
+                            return _stop({"ok": True, "error": "",
+                                          "action_type": kind,
+                                          "target": target,
+                                          "browser_used": browser_used,
+                                          "loop_capped": True})
+                        ran_step, ran_type = body_no, body_type
+                        stopped = _exec_step(body_no, body)
+                        if stopped is not None:
+                            return _stop(stopped)
+                        if gap is not None:
+                            ran_step, ran_type = gap_no, "delay"
+                            stopped = _exec_step(gap_no, gap)
+                            if stopped is not None:
+                                return _stop(stopped)
+                        iterations += 1
+                    # unreachable — every loop exit returns above
+                ran_step, ran_type = current_step, current_type
+                stopped = _exec_step(current_step, step)
+                if stopped is not None:
+                    return _stop(stopped)
+                index += 1
             # WS-498: the stop may have arrived during the *last* step — the
             # loop ends without another boundary check, so close it here and
             # name the step that was in flight.
             if cancel is not None and cancel.is_set() and ran_step:
-                return _macro_cancelled(action, ran_step, total_steps,
-                                        ran_type)
+                return _stop(_macro_cancelled(action, ran_step, total_steps,
+                                              ran_type))
             return {"ok": True, "error": "", "action_type": kind,
                     "target": target, "browser_used": browser_used}
         except Exception as e:  # noqa: BLE001
+            # A macro that dies mid-send must not leave a modifier held.
+            _macro_release_all(kb)
             return {"ok": False, "error": f"{type(e).__name__}: {e}",
                     "action_type": kind, "target": target,
                     "step": current_step, "step_type": current_type}

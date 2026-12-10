@@ -746,6 +746,12 @@ function formatMacro(steps) {
 
 function formatMacroStep(s) {
   if (s.type === "delay") return "wait:" + (s.value || 0);
+  // WS-799：流程步骤作用于紧随其后的一步，文本视图里就是两行。
+  if (s.type === "repeat") {
+    const n = String(s.value === undefined || s.value === "" ? 1 : s.value);
+    return "repeat:" + n;
+  }
+  if (s.type === "loop") return "loop";
   if (s.type === "text") {
     const d = typeof s.delay === "number" && isFinite(s.delay) ? s.delay : null;
     return (d === null ? "text:" : "text!" + d + ":") + (s.value || "");
@@ -763,6 +769,8 @@ function parseMacro(text) {
     .map((l) => l.trim())
     .filter(Boolean)
     .map((line) => {
+      // WS-799：`loop` 没有值，用户通常就写一行 loop（不带冒号）。
+      if (line.toLowerCase() === "loop") return { type: "loop", value: "" };
       const i = line.indexOf(":");
       if (i < 0) return { type: "key", value: line };
       let kind = line.slice(0, i).trim().toLowerCase();
@@ -774,6 +782,8 @@ function parseMacro(text) {
         kind = "text";
       }
       if (kind === "wait" || kind === "delay") return { type: "delay", value: parseInt(value, 10) || 0 };
+      if (kind === "repeat") return { type: "repeat", value };
+      if (kind === "loop") return { type: "loop", value: "" };
       if (kind === "text") {
         return textDelay === null
           ? { type: "text", value }
@@ -831,7 +841,22 @@ function serializeMacroSteps(steps) {
 
 const MACRO_KNOWN_KINDS = new Set([
   "key", "text", "paste", "delay", "wait", "url", "browser", "app",
+  // WS-799：重复 / 循环（作用于紧随其后的一步）。
+  "repeat", "loop",
 ]);
+
+// 与 host/app.py 的 MACRO_REPEAT_MAX / MACRO_LOOP_MIN_WAIT_MS 同值：前端只做
+// 编辑期提示，真正的闸门在后端导入校验与执行器上。
+const MACRO_REPEAT_MAX = 1000;
+const MACRO_LOOP_MIN_WAIT_MS = 50;
+
+/** 重复次数是否合法（1–1000 的整数，允许用户暂时输入空串）。 */
+function macroRepeatCount(value) {
+  const raw = String(value === undefined ? "" : value).trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const n = parseInt(raw, 10);
+  return n >= 1 && n <= MACRO_REPEAT_MAX ? n : null;
+}
 
 function lintMacroLine(line) {
   const i = line.indexOf(":");
@@ -850,6 +875,13 @@ function lintMacroLine(line) {
   if (kind === "wait" || kind === "delay") {
     if (!/^\d+$/.test(value)) return { level: "error", message: t("keys.err_wait_ms") };
     return null;
+  }
+  if (kind === "repeat") {
+    return macroRepeatCount(value) === null
+      ? { level: "error", message: t("keys.err_repeat_value") } : null;
+  }
+  if (kind === "loop") {
+    return value ? { level: "warn", message: t("keys.err_loop_value") } : null;
   }
   if (kind === "key") {
     return value ? null : { level: "error", message: t("keys.err_key_missing") };
@@ -871,15 +903,63 @@ function lintMacroLine(line) {
   return null;
 }
 
+/**
+ * WS-799：重复 / 循环的合法性取决于「紧随其后的那一步」，逐行看不出来。
+ * 返回的 line 是步骤在 steps 数组里的 1-based 序号，调用方再映射回行号。
+ */
+function macroStructureIssues(steps) {
+  const out = [];
+  steps.forEach((step, i) => {
+    if (step.type !== "repeat" && step.type !== "loop") return;
+    const next = steps[i + 1];
+    const after = steps[i + 2];
+    if (!next) {
+      out.push({
+        line: i + 1,
+        level: "error",
+        message: t(step.type === "repeat" ? "keys.err_repeat_last" : "keys.err_loop_last"),
+      });
+      return;
+    }
+    if (next.type === "repeat" || next.type === "loop") {
+      out.push({ line: i + 1, level: "error", message: t("keys.err_nested") });
+      return;
+    }
+    if (step.type !== "loop") return;
+    // 循环体 = 下一步；紧跟其后的一步若是 wait，就是循环的节拍间隔。
+    const waitMs = next.type === "delay"
+      ? parseInt(next.value, 10)
+      : (after && after.type === "delay" ? parseInt(after.value, 10) : NaN);
+    if (!(waitMs >= MACRO_LOOP_MIN_WAIT_MS)) {
+      out.push({
+        line: i + 1,
+        level: "error",
+        message: t("keys.err_loop_wait", { min: MACRO_LOOP_MIN_WAIT_MS }),
+      });
+    }
+  });
+  return out;
+}
+
 function lintMacroText(text) {
   const out = [];
+  const steps = [];
+  const stepLine = [];
   text.split("\n").forEach((raw, i) => {
     const line = raw.trim();
     if (!line) return;
     const issue = lintMacroLine(line);
     if (issue) out.push({ line: i + 1, ...issue });
+    const parsed = parseMacro(line)[0];
+    if (parsed) {
+      steps.push(parsed);
+      stepLine.push(i + 1);
+    }
   });
-  return out;
+  macroStructureIssues(steps).forEach((it) => {
+    out.push({ ...it, line: stepLine[it.line - 1] || it.line });
+  });
+  return out.sort((a, b) => a.line - b.line);
 }
 
 function lintMacroStep(step) {
@@ -888,6 +968,13 @@ function lintMacroStep(step) {
   const value = String(step.value === undefined ? "" : step.value);
   if (type === "delay") {
     return /^\d+$/.test(value) ? null : { level: "error", message: t("keys.err_wait_int") };
+  }
+  if (type === "repeat") {
+    return macroRepeatCount(value) === null
+      ? { level: "error", message: t("keys.err_repeat_value") } : null;
+  }
+  if (type === "loop") {
+    return value ? { level: "warn", message: t("keys.err_loop_value") } : null;
   }
   if (type === "key") return value ? null : { level: "error", message: t("keys.err_key_absent") };
   if (type === "app") return value ? null : { level: "error", message: t("keys.err_app_absent") };
@@ -926,6 +1013,8 @@ const macroStepOptions = () => [
   ["url", t("keys.step_url")],
   ["browser", t("keys.step_browser")],
   ["app", t("keys.step_app")],
+  ["repeat", t("keys.step_repeat")],
+  ["loop", t("keys.step_loop")],
 ];
 
 const MACRO_STEP_DEFAULTS = {
@@ -936,6 +1025,9 @@ const MACRO_STEP_DEFAULTS = {
   url: () => ({ type: "url", value: "https://" }),
   browser: () => ({ type: "browser", value: "default" }),
   app: () => ({ type: "app", value: "" }),
+  // WS-799：新插入的重复默认 1 次（与文本视图 repeat:1 一致），循环无值。
+  repeat: () => ({ type: "repeat", value: "1" }),
+  loop: () => ({ type: "loop", value: "" }),
 };
 
 // 函数而不是常量：模块加载时文案表还是空的，const 会把按钮文字冻成
@@ -948,6 +1040,8 @@ const macroQuickInserts = () => [
   ["url", t("keys.kind_url")],
   ["browser", t("keys.kind_browser")],
   ["app", t("keys.kind_app")],
+  ["repeat", t("keys.kind_repeat")],
+  ["loop", t("keys.kind_loop")],
 ];
 
 /* ---------------- 宏 Key 步骤：按一次组合键就录入（WS-651） ----------------
@@ -1268,6 +1362,17 @@ function mountMacroEditor(holder, action) {
   const lintSteps = $('[data-lint="steps"]', wrap);
   const lintText = $('[data-lint="text"]', wrap);
 
+  /** 步骤视图的行级 lint：逐行问题 + 重复 / 循环的结构问题。 */
+  function stepsLintHtml() {
+    const issues = steps.map((s, i) => {
+      const issue = lintMacroStep(s);
+      return issue ? { line: i + 1, ...issue } : null;
+    }).filter(Boolean);
+    macroStructureIssues(steps).forEach((it) => issues.push(it));
+    issues.sort((a, b) => a.line - b.line);
+    return macroLintHtml(issues);
+  }
+
   // silent = 只初始化界面，不回写配置、不触发自动保存（打开抽屉不该算改动）。
   function commit({ fromText = false, silent = false } = {}) {
     if (!silent) {
@@ -1280,11 +1385,7 @@ function mountMacroEditor(holder, action) {
       else textArea.value = serializeMacroSteps(steps);
     }
     count.textContent = t("keys.macro_count", { count: steps.length });
-    lintSteps.innerHTML = macroLintHtml(
-      steps.map((s, i) => {
-        const issue = lintMacroStep(s);
-        return issue ? { line: i + 1, ...issue } : null;
-      }).filter(Boolean));
+    lintSteps.innerHTML = stepsLintHtml();
     if (textArea) lintText.innerHTML = macroLintHtml(lintMacroText(textArea.value));
     if (silent) return;
     markDirty();
@@ -1314,12 +1415,24 @@ function mountMacroEditor(holder, action) {
       }).join("");
       const extra = MACRO_KNOWN_KINDS.has(step.type) ? "" :
         `<option value="${step.type}" selected>${t("keys.unknown_type_option", { type: escapeHtml(step.type) })}</option>`;
+      // WS-799：repeat 用 number（1–1000），loop 没有值；两者行首带徽标。
+      const isRepeat = step.type === "repeat";
+      const isLoop = step.type === "loop";
+      const valueType = isRepeat ? "number" : step.type === "delay" ? "number" : "text";
+      const valueRange = isRepeat
+        ? `min="1" max="${MACRO_REPEAT_MAX}" step="1"`
+        : step.type === "delay" ? 'min="0" step="1"' : "";
+      const badge = isRepeat
+        ? `<span class="macro-badge" title="${t("keys.step_repeat")}">↻ ×${escapeHtml(String(step.value === undefined || step.value === "" ? 1 : step.value))}</span>`
+        : isLoop
+          ? `<span class="macro-badge" title="${t("keys.step_loop")}">↻ ∞</span>`
+          : "";
       row.innerHTML = `
+        ${badge}
         <select class="ms-type">${opts}${extra}</select>
-        <input class="ms-value" type="${step.type === "delay" ? "number" : "text"}"
-          ${step.type === "delay" ? 'min="0" step="1"' : ""}
+        ${isLoop ? "" : `<input class="ms-value" type="${valueType}" ${valueRange}
           placeholder="${macroValuePlaceholder(step.type)}"
-          value="${escapeHtml(String(step.value === undefined ? "" : step.value))}">
+          value="${escapeHtml(String(step.value === undefined ? "" : step.value))}">`}
         ${step.type === "text"
           ? `<input class="ms-delay" type="number" min="0" step="1" title="${t("keys.text_delay_placeholder")}"
                value="${step.delay === undefined ? "" : step.delay}">`
@@ -1353,11 +1466,19 @@ function mountMacroEditor(holder, action) {
         commit();
       };
       const valueEl = $(".ms-value", row);
-      valueEl.oninput = () => {
-        steps[i].value = valueEl.value;
-        err.innerHTML = issueFor(steps[i]);
-        commit();
-      };
+      const badgeEl = $(".macro-badge", row);
+      if (valueEl) {
+        valueEl.oninput = () => {
+          // WS-803：`_raw` 是切视图时原样保留的行文本；一旦行内改过值，再输出
+          // 原文就会把这次修改吞掉（改 repeat:3 → 5，文本视图仍是 repeat:3）。
+          delete steps[i]._raw;
+          steps[i].value = valueEl.value;
+          // 徽标跟着次数走：改成 7 就显示「↻ ×7」，不用重绘整行。
+          if (badgeEl && isRepeat) badgeEl.textContent = "↻ ×" + (valueEl.value || "1");
+          err.innerHTML = issueFor(steps[i]);
+          commit();
+        };
+      }
       if (step.type === "key") {
         // 录入按钮：写回值仍走 commit()，摘要卡与「有未下发修改」在同一次
         // 渲染里更新，宏编辑器以外的状态（textValue / lint）也一起刷新。
@@ -1371,6 +1492,8 @@ function mountMacroEditor(holder, action) {
           hint: recHint,
           value: steps[i].value,
           apply: (name) => {
+            // 录入也是改行：原文（可能写着别的键名）不能再盖回去。
+            delete steps[i]._raw;
             steps[i].value = name;
             valueEl.value = name;
             err.innerHTML = issueFor(steps[i]);
@@ -1381,6 +1504,8 @@ function mountMacroEditor(holder, action) {
       const delayEl = $(".ms-delay", row);
       if (delayEl) {
         delayEl.oninput = () => {
+          // 逐字延迟属于 `text!N:` 前缀，同样要丢掉原文才写得出新值。
+          delete steps[i]._raw;
           if (delayEl.value === "") delete steps[i].delay;
           else steps[i].delay = Math.max(0, parseInt(delayEl.value, 10) || 0);
           err.innerHTML = issueFor(steps[i]);
@@ -1473,11 +1598,7 @@ function mountMacroEditor(holder, action) {
       const err = $(".ms-error", row);
       if (err) err.innerHTML = issueFor(step);
     });
-    lintSteps.innerHTML = macroLintHtml(
-      steps.map((s, i) => {
-        const issue = lintMacroStep(s);
-        return issue ? { line: i + 1, ...issue } : null;
-      }).filter(Boolean));
+    lintSteps.innerHTML = stepsLintHtml();
     // 录入态是「暂时」的：切语言只换文案，不退出、不动值。
     retranslateMacroRecord();
     if (textArea) lintText.innerHTML = macroLintHtml(lintMacroText(textArea.value));
@@ -1521,6 +1642,8 @@ function mountMacroEditor(holder, action) {
 }
 
 function macroValuePlaceholder(type) {
+  if (type === "repeat") return "1–" + MACRO_REPEAT_MAX;
+  if (type === "loop") return "";
   if (type === "delay") return t("keys.wait_placeholder");
   if (type === "key") return "Tab / F5 / ctrl+alt+t";
   if (type === "text") return t("keys.text_placeholder");
