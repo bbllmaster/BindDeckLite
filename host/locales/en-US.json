@@ -117,6 +117,7 @@
   "error.gh_unreachable": "Cannot reach GitHub: %s",
   "error.log_export_empty": "There is no log to export",
   "error.log_export_write_failed": "Could not write the log file: {detail}",
+  "error.macro_loop_no_wait_runtime": "This loop body has no wait of at least {min} ms, so the macro was not run (it would fire thousands of inputs a second at the focused window). Add a wait step to the loop body and save again.",
   "error.macro_need_keyboard": "Macros need the keyboard package: pip install keyboard",
   "error.macro_paste_hotkey": "Could not send the paste shortcut {hotkey} ({name}: {message}); the paste step falls back to typing",
   "error.media_need_keyboard": "Media keys need the keyboard package: pip install keyboard",

@@ -1469,6 +1469,9 @@ function mountMacroEditor(holder, action) {
       const badgeEl = $(".macro-badge", row);
       if (valueEl) {
         valueEl.oninput = () => {
+          // WS-803：`_raw` 是切视图时原样保留的行文本；一旦行内改过值，再输出
+          // 原文就会把这次修改吞掉（改 repeat:3 → 5，文本视图仍是 repeat:3）。
+          delete steps[i]._raw;
           steps[i].value = valueEl.value;
           // 徽标跟着次数走：改成 7 就显示「↻ ×7」，不用重绘整行。
           if (badgeEl && isRepeat) badgeEl.textContent = "↻ ×" + (valueEl.value || "1");
@@ -1489,6 +1492,8 @@ function mountMacroEditor(holder, action) {
           hint: recHint,
           value: steps[i].value,
           apply: (name) => {
+            // 录入也是改行：原文（可能写着别的键名）不能再盖回去。
+            delete steps[i]._raw;
             steps[i].value = name;
             valueEl.value = name;
             err.innerHTML = issueFor(steps[i]);
@@ -1499,6 +1504,8 @@ function mountMacroEditor(holder, action) {
       const delayEl = $(".ms-delay", row);
       if (delayEl) {
         delayEl.oninput = () => {
+          // 逐字延迟属于 `text!N:` 前缀，同样要丢掉原文才写得出新值。
+          delete steps[i]._raw;
           if (delayEl.value === "") delete steps[i].delay;
           else steps[i].delay = Math.max(0, parseInt(delayEl.value, 10) || 0);
           err.innerHTML = issueFor(steps[i]);

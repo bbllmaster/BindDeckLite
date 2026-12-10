@@ -1722,6 +1722,38 @@ def _macro_step_type(step) -> str:
     return str((step or {}).get("type") or "") if isinstance(step, dict) else ""
 
 
+def _macro_loop_body(macro, index):
+    """Split the ``loop`` at *index* into its body and pacing gap.
+
+    The single definition of "what a loop repeats" — the importer and the
+    runner both call this, so a config that skips the importer is judged by
+    exactly the same rule as a backup file.
+
+    The body is the step right after ``loop``.  When that step is itself a
+    ``delay`` it is the body (a pure timer).  Otherwise the ``delay`` right
+    after it is the loop's pacing gap and belongs to the loop, so
+    ``loop / key:space / wait:500`` repeats "space, then wait 500 ms" — the
+    shape the feature was asked for.
+
+    Returns ``None`` when there is nothing to loop, else a dict with
+    ``body_index``, ``gap_index`` (``None`` when the body is the delay itself)
+    and ``wait_ms`` (``None`` when the body carries no ``delay`` at all).
+    """
+    total = len(macro)
+    body_index = index + 1
+    if body_index >= total:
+        return None
+    if _macro_step_type(macro[body_index]) == "delay":
+        return {"body_index": body_index, "gap_index": None,
+                "wait_ms": _macro_delay_ms(macro[body_index])}
+    gap_index = body_index + 1
+    if (gap_index < total
+            and _macro_step_type(macro[gap_index]) == "delay"):
+        return {"body_index": body_index, "gap_index": gap_index,
+                "wait_ms": _macro_delay_ms(macro[gap_index])}
+    return {"body_index": body_index, "gap_index": None, "wait_ms": None}
+
+
 def _validate_macro_flow(macro, where) -> None:
     """Reject ``repeat`` / ``loop`` arrangements that are unsafe or do nothing.
 
@@ -1732,16 +1764,23 @@ def _validate_macro_flow(macro, where) -> None:
 
     Raises ``ActionsImportError`` (reject the whole file, change nothing) for:
     a bad or out-of-range count, a flow step at the end (nothing to repeat),
-    nesting, a loop body without a >= 50 ms wait, and a macro whose worst-case
-    send count exceeds ``MACRO_TOTAL_SEND_BUDGET``.
+    nesting, a loop body without a >= 50 ms wait, and a macro that uses
+    ``repeat`` / ``loop`` and whose worst-case send count exceeds
+    ``MACRO_TOTAL_SEND_BUDGET``.
     """
     total = len(macro)
     worst_case = 0
+    # WS-803: the send budget exists because ``repeat`` / ``loop`` multiply a
+    # step into many sends.  A macro made only of the original 7 step types is
+    # one send per step, which was always allowed — applying the budget to it
+    # would reject a 5001-step legacy macro that imported fine before.
+    has_flow = False
     index = 0
     while index < total:
         stype = _macro_step_type(macro[index])
         step_no = index + 1
         if stype == "repeat":
+            has_flow = True
             count = _macro_repeat_value(macro[index])
             if count is None or count < 1:
                 raise ActionsImportError(t(
@@ -1764,6 +1803,7 @@ def _validate_macro_flow(macro, where) -> None:
             index += 1
             continue
         if stype == "loop":
+            has_flow = True
             if index + 1 >= total:
                 raise ActionsImportError(t(
                     "error.actions_import_loop_last",
@@ -1773,18 +1813,12 @@ def _validate_macro_flow(macro, where) -> None:
                 raise ActionsImportError(t(
                     "error.actions_import_nested",
                     where=where, step=step_no))
-            # The body is the next step; a ``delay`` right after it is the
-            # loop's pacing gap and is consumed by the loop.
-            if body == "delay":
-                wait_ms = _macro_delay_ms(macro[index + 1])
-            else:
-                wait_ms = (_macro_delay_ms(macro[index + 2])
-                           if index + 2 < total
-                           and _macro_step_type(macro[index + 2]) == "delay"
-                           else None)
+            wait_ms = _macro_loop_body(macro, index)["wait_ms"]
             if wait_ms is None or wait_ms < MACRO_LOOP_MIN_WAIT_MS:
-                # This is the only gate against "loop + key:click" firing
-                # thousands of clicks a second — never soften it.
+                # This is the gate against "loop + key:click" firing
+                # thousands of clicks a second — never soften it.  The runner
+                # re-checks it against the same helper, because the importer
+                # is not the only way a macro reaches config.json.
                 raise ActionsImportError(t(
                     "error.actions_import_loop_no_wait",
                     where=where, step=step_no, min=MACRO_LOOP_MIN_WAIT_MS))
@@ -1793,7 +1827,7 @@ def _validate_macro_flow(macro, where) -> None:
             continue
         worst_case += 1
         index += 1
-    if worst_case > MACRO_TOTAL_SEND_BUDGET:
+    if has_flow and worst_case > MACRO_TOTAL_SEND_BUDGET:
         raise ActionsImportError(t(
             "error.actions_import_budget", where=where,
             total=worst_case, budget=MACRO_TOTAL_SEND_BUDGET))
@@ -5394,10 +5428,20 @@ def _macro_release_all(kb) -> None:
 
     WS-799 safety constraint 6: a loop can be stopped in the middle of a
     keystroke, so the stop path must not assume the last ``send`` finished.
-    ``keyboard`` has no ``release_all``; a stub may provide one (that is also
-    how the regression observes the call), otherwise the modifier keys are
-    released one by one.  Failures are swallowed on purpose — releasing must
-    never turn a clean stop into an exception.
+
+    The real ``keyboard`` package has **no** ``release_all``
+    (``hasattr(keyboard, "release_all")`` is False), so the branch that runs in
+    production is the per-key fallback below.  A stub may provide
+    ``release_all`` — the regression uses that to observe the call.
+
+    Only the five modifiers in ``MACRO_HELD_KEYS`` need releasing: ``send``
+    presses and releases an ordinary key itself, so a plain ``key:click`` can
+    never be left down.  What can stay held is a modifier (``ctrl`` in
+    ``ctrl+alt+t``) whose release never arrived.  A future hold-style step must
+    extend ``MACRO_HELD_KEYS`` instead of relying on this loop to guess.
+
+    Failures are swallowed on purpose — releasing must never turn a clean stop
+    into an exception.
     """
     if kb is None:
         return
@@ -5809,8 +5853,14 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                 if st == "repeat":
                     count = _macro_repeat_value(step)
                     # The importer already rejected out-of-range counts; a
-                    # hand-edited config is clamped here instead of trusted.
-                    count = (MACRO_REPEAT_MAX if count is None
+                    # hand-edited config (or a config posted straight to
+                    # /api/config, which stores ``keys`` verbatim) is fixed up
+                    # here instead of trusted.  An unparsable value — the
+                    # editor leaves ``""`` when the number input is cleared —
+                    # falls back to *one* send, never to the maximum: the user
+                    # sees a red lint line, so running it a thousand times
+                    # would be the worst possible reading of "invalid".
+                    count = (1 if count is None
                              else min(max(count, 1), MACRO_REPEAT_MAX))
                     body_index = index + 1
                     if body_index >= total_steps:
@@ -5831,23 +5881,37 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                     index = body_index + 1
                     continue
                 if st == "loop":
-                    body_index = index + 1
-                    if body_index >= total_steps:
+                    spec = _macro_loop_body(macro_steps, index)
+                    if spec is None:
+                        # Only reachable from a hand-edited config: a loop at
+                        # the end has nothing to repeat, so skip it rather than
+                        # spin forever.
                         index += 1
                         continue
+                    body_index = spec["body_index"]
                     body = macro_steps[body_index]
                     body_no = body_index + 1
                     body_type = str(body.get("type") or "")
-                    # The body is the next step; a ``delay`` right after it is
-                    # the pacing gap and belongs to the loop, so the loop
-                    # consumes it instead of letting it run once outside.
-                    gap = None
-                    gap_no = 0
-                    if body_type != "delay" and body_index + 1 < total_steps:
-                        candidate = macro_steps[body_index + 1]
-                        if str(candidate.get("type") or "") == "delay":
-                            gap = candidate
-                            gap_no = body_index + 2
+                    # WS-803: the second gate.  ``POST /api/config`` stores
+                    # ``keys`` verbatim and the macro editor autosaves 500 ms
+                    # after every keystroke without consulting its red lint —
+                    # so ``loop`` + ``key:click`` can reach the runner without
+                    # ever passing the importer.  Unpaced, it sent ~700 000
+                    # clicks a second.  Refuse, do not clamp: silently slowing
+                    # a config the user wrote is worse than telling them.
+                    wait_ms = spec["wait_ms"]
+                    if wait_ms is None or wait_ms < MACRO_LOOP_MIN_WAIT_MS:
+                        message = t("error.macro_loop_no_wait_runtime",
+                                    min=MACRO_LOOP_MIN_WAIT_MS)
+                        add_event("warn", message, dev_id, "warn")
+                        return _stop({"ok": False, **_err(message),
+                                      "logged": True,
+                                      "action_type": kind, "target": target})
+                    # The pacing gap is the loop's, so it runs once per
+                    # iteration and is never executed again outside the loop.
+                    gap = (macro_steps[spec["gap_index"]]
+                           if spec["gap_index"] is not None else None)
+                    gap_no = spec["gap_index"] + 1 if gap is not None else 0
                     started_at = time.monotonic()
                     iterations = 0
                     while True:

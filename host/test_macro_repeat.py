@@ -8,9 +8,10 @@ wait 闸门、去掉步数 / 墙钟上限、停止时不 releaseAll）这里就�
 两条硬约束是本文件的核心：
 
 * ``loop`` 的循环体必须带 ≥50 ms 的 ``wait``，否则整份导入被拒 —— 这是
-  「每秒上千次点击」的唯一闸门；
-* 循环运行时有步数与墙钟双重上限，停止 / 异常退出必须走 ``release_all``，
-  不留按下的键。
+  「每秒上千次点击」的闸门；执行器自己也要再挡一次（``POST /api/config``
+  原样收下 ``keys``、编辑器自动保存不看红字 lint，导入根本不是唯一入口）；
+* 循环运行时有步数与墙钟双重上限，停止 / 异常退出必须清理按键，不留按下
+  的键（真实 ``keyboard`` 没有 ``release_all``，靠逐个 ``release``）。
 
 跑法::
 
@@ -139,6 +140,21 @@ def test_repeat_count_is_clamped_for_a_hand_edited_config():
     assert kb.sent == ["a"] * 5, kb.sent
 
 
+@pytest.mark.parametrize("value", ["", "abc", "1.5", "-2", "0", None])
+def test_invalid_repeat_value_sends_once_not_max(value):
+    """非法次数只能退化成 1 次，绝不能放大成上限 1000 次连点。
+
+    ``POST /api/config`` 原样收下宏，编辑器清空 number 输入得到 ``""``；
+    旧实现在 ``count is None`` 时取 ``MACRO_REPEAT_MAX``，用户看到红字校验
+    却在按键时被连发 1000 次。
+    """
+    step = {"type": "repeat"} if value is None else {"type": "repeat", "value": value}
+    result, kb = _run([step, {"type": "key", "value": "a"}])
+
+    assert result["ok"] is True, result
+    assert kb.sent == ["a"], kb.sent
+
+
 # --- loop: the runtime bounds ---------------------------------------------
 
 def test_loop_stops_at_the_step_limit_and_warns():
@@ -192,6 +208,52 @@ def test_loop_body_is_step_plus_pacing_delay():
     assert kb.sent == ["space", "space"], kb.sent
 
 
+# --- loop: the runtime gate (no import involved) --------------------------
+#
+# 导入校验不是唯一入口：``POST /api/config`` 把 ``keys`` 原样收下，宏编辑器
+# 的自动保存也不看红字 lint。执行器必须自己再挡一次，否则「每秒上千次点击」
+# 只要一条没走导入的配置就能复现。
+
+def test_loop_without_wait_is_refused_by_the_runner():
+    """未经导入的 ``loop`` + ``key:click``：一次都不许发。"""
+    result, kb = _run([
+        {"type": "loop"},
+        {"type": "key", "value": "click"},
+    ])
+
+    assert result["ok"] is False, result
+    assert kb.sent == [], kb.sent
+    assert "50" in result["error"], result
+    warns = [e for e in host_app._events if e["level"] == "warn"]
+    assert warns, "运行时拒绝必须记一条 warn"
+    assert "50" in " ".join(e["text"] for e in warns), warns
+
+
+def test_loop_with_short_wait_is_refused_by_the_runner():
+    """10 ms 的等待同样挡在执行器入口，不自动抬高。"""
+    result, kb = _run([
+        {"type": "loop"},
+        {"type": "key", "value": "click"},
+        {"type": "delay", "value": 10},
+    ])
+
+    assert result["ok"] is False, result
+    assert kb.sent == [], kb.sent
+    assert "50" in result["error"], result
+
+
+def test_loop_with_a_delay_body_still_runs_from_the_runner():
+    """纯计时器循环（循环体就是 wait）是安全的，执行器照常跑。"""
+    with mock.patch.object(host_app, "MACRO_LOOP_MAX_STEPS", 2):
+        result, kb = _run([
+            {"type": "loop"},
+            {"type": "delay", "value": 50},
+        ])
+
+    assert result["ok"] is True, result
+    assert kb.sent == [], kb.sent
+
+
 # --- loop: stop / cleanup --------------------------------------------------
 
 def test_stop_during_loop_is_prompt_and_releases_keys():
@@ -225,6 +287,46 @@ def test_exception_mid_macro_releases_keys():
 
     assert result["ok"] is False, result
     assert kb.released >= 1, "异常路径必须 release_all"
+
+
+class _RealKeyboardShim:
+    """生产 ``keyboard`` 模块的形状：没有 ``release_all``，只有 ``release``。
+
+    ``_StubKeyboard.release_all`` 是测试桩独有的钩子，真实停止路径走的是
+    「逐个 release 修饰键」的回退分支；这个桩专门覆盖那条分支。
+    """
+
+    def __init__(self, on_send=None):
+        self.sent = []
+        self.released = []
+        self._on_send = on_send
+
+    def send(self, keys, *args, **kwargs):
+        self.sent.append(str(keys))
+        if self._on_send is not None:
+            self._on_send(self)
+
+    def write(self, text, *args, **kwargs):
+        pass
+
+    def release(self, key):
+        self.released.append(str(key))
+
+
+def test_stop_during_loop_releases_every_held_key_without_release_all():
+    """真实 ``keyboard`` 没有 ``release_all``：停止时逐个 release 修饰键。"""
+    cancel = threading.Event()
+    kb = _RealKeyboardShim(on_send=lambda _kb: cancel.set())
+
+    with mock.patch.object(host_app, "MACRO_LOOP_MAX_STEPS", 100000):
+        result, kb = _run([
+            {"type": "loop"},
+            {"type": "key", "value": "click"},
+            {"type": "delay", "value": 50},
+        ], kb=kb, cancel=cancel)
+
+    assert result["cancelled"] is True, result
+    assert sorted(kb.released) == sorted(host_app.MACRO_HELD_KEYS), kb.released
 
 
 # --- import validation: the hard gates ------------------------------------
@@ -320,6 +422,17 @@ def test_old_macro_without_flow_steps_is_untouched():
         {"type": "browser", "value": "default"},
         {"type": "app", "value": "notepad.exe"},
     ]))
+
+
+def test_old_macro_over_the_send_budget_still_imports():
+    """预算只针对 ``repeat`` / ``loop``：纯旧步骤多长都不该被拒。
+
+    旧宏里「一步 = 一次发送」是既有行为，把 5001 个 ``key`` 判成超预算就是
+    给老用户凭空加了一道今天没有的闸门。
+    """
+    macro = [{"type": "key", "value": "a"}] * (host_app.MACRO_TOTAL_SEND_BUDGET + 1)
+
+    host_app.validate_actions_import(_backup(macro))
 
 
 # --- summary / redaction ---------------------------------------------------

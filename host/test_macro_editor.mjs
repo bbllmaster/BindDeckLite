@@ -299,6 +299,64 @@ test("步骤视图里非法结构也会显示在 lint 区（不用切到文本�
   assert.ok(lint.includes("循环体必须包含"), lint);
 });
 
+/* ---------------- 行内编辑必须反映到文本视图 ---------------- */
+
+// `parseMacroDetailed` 会给每步留一份 `_raw` 原文，切视图时原样输出。行内改过
+// 值之后若还留着原文，文本视图会显示旧值、再切回步骤视图就丢掉这次修改。
+
+function rowInput(list, i, sel) {
+  const el = list.children[i].querySelector(sel);
+  assert.ok(el, `第 ${i + 1} 行没有 ${sel}`);
+  return el;
+}
+
+test("步骤视图改 repeat 次数后，序列化输出新值而不是原文", () => {
+  const steps = M.parseMacroDetailed("repeat:3\nkey:click");
+  const { action, list } = mount(steps);
+
+  const valueEl = rowInput(list, 0, ".ms-value");
+  valueEl.value = "5";
+  valueEl.oninput();
+
+  assert.equal(action.value, "repeat:5\nkey:click", action.value);
+  assert.equal(action.macro[0].value, "5", JSON.stringify(action.macro));
+});
+
+test("步骤视图换掉 key 名称后，序列化输出新值而不是原文", () => {
+  const steps = M.parseMacroDetailed("key:click");
+  const { action, list } = mount(steps);
+
+  const valueEl = rowInput(list, 0, ".ms-value");
+  valueEl.value = "space";
+  valueEl.oninput();
+
+  assert.equal(action.value, "key:space", action.value);
+});
+
+test("步骤视图改 text 的逐字延迟后，序列化输出 text!N: 新值", () => {
+  const steps = M.parseMacroDetailed("text!50:hello");
+  const { action, list } = mount(steps);
+
+  const delayEl = rowInput(list, 0, ".ms-delay");
+  delayEl.value = "80";
+  delayEl.oninput();
+
+  assert.equal(action.value, "text!80:hello", action.value);
+  assert.equal(action.macro[0].delay, 80, JSON.stringify(action.macro));
+});
+
+test("未编辑的步骤仍按原文输出（切视图不改写字面）", () => {
+  const steps = M.parseMacroDetailed("repeat:3\nkey:click");
+  const { action, list } = mount(steps);
+
+  // 只改第二行，第一行保持原文（含 repeat:3 的写法，不被规范化成别的）。
+  const valueEl = rowInput(list, 1, ".ms-value");
+  valueEl.value = "space";
+  valueEl.oninput();
+
+  assert.equal(action.value, "repeat:3\nkey:space", action.value);
+});
+
 /* ---------------- 与后端常量同源 ---------------- */
 
 test("MACRO_REPEAT_MAX / MACRO_LOOP_MIN_WAIT_MS 与 app.py 一致", () => {

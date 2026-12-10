@@ -117,6 +117,7 @@
   "error.gh_unreachable": "无法连接 GitHub：%s",
   "error.log_export_empty": "没有可导出的日志",
   "error.log_export_write_failed": "写入日志文件失败：{detail}",
+  "error.macro_loop_no_wait_runtime": "「循环」的循环体没有 ≥{min}ms 的等待，已拒绝执行（否则会以每秒上千次的速度向当前窗口发送输入）。请给循环体加一步 wait，然后重新保存。",
   "error.macro_need_keyboard": "宏需要 keyboard 库: pip install keyboard",
   "error.macro_paste_hotkey": "粘贴快捷键 {hotkey} 发送失败（{name}: {message}），paste 步骤回退逐字符输入",
   "error.media_need_keyboard": "媒体键需要 keyboard 库: pip install keyboard",
