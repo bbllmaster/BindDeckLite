@@ -1085,14 +1085,64 @@ struct KeysForm {
   }
 };
 
+// WS-804: dark theme shared by the config page and the OTA page. The two
+// pages are separate string literals in different handlers and there is no
+// shared CSS file to fetch, so each page inlines these blocks; keeping the
+// text in one constant means flash holds a single copy instead of two.
+// With JS off nothing here runs: no attribute is written, no button is shown,
+// and both pages stay byte-for-byte the light pages they were.
+static const char THEME_BOOT[] =
+  "<script>var t='light';try{t=localStorage.theme}catch(e){}"
+  "if(t!='dark'&&t!='light')t=matchMedia&&matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';"
+  "document.documentElement.setAttribute('data-theme',t)</script>";
+// Token names follow host/static/style.css so both surfaces read the same.
+static const char THEME_VARS[] =
+  "[data-theme=dark]{color-scheme:dark;--bg:#0b0e14;--text:#e6ecf7;--muted:#95a1b6;"
+  "--card:#151a26;--line:#242c3d;--accent:#35e0c2;--danger:#ff6b6b;--ok:#3ddc84;"
+  "--warn:#f5b544}";
+static const char THEME_COMMON[] =
+  "[data-theme=dark] body{background:var(--bg);color:var(--text)}"
+  "[data-theme=dark] a{color:#8ab4f8}";
+// position:fixed keeps the switch out of flow: it can never push the title,
+// the forms or a 320 px layout. Hidden in the markup; the script unhides it.
+static const char THEME_BTN_CSS[] =
+  "#themeBtn{position:fixed;top:8px;right:8px;z-index:9;padding:4px 8px;"
+  "font:inherit;font-size:12px;border:1px solid #dadce0;border-radius:6px;"
+  "background:#fff;color:#3c4043;cursor:pointer}"
+  "[data-theme=dark] #themeBtn{background:var(--card);color:var(--text);"
+  "border-color:var(--line)}";
+static const char THEME_BTN_HTML[] =
+  "<button id='themeBtn' type='button' aria-label='切换主题' hidden></button>";
+// Three-state switch: auto -> dark -> light -> auto. It only writes the
+// localStorage key and the html attribute, never navigates, so unsaved form
+// values (and a chosen OTA file) survive the switch. A failed localStorage
+// (private mode) still applies the theme for this page view.
+static const char THEME_JS[] =
+  "<script id='theme'>(function(){"
+  "var b=document.getElementById('themeBtn');if(!b)return;"
+  "var m=matchMedia?matchMedia('(prefers-color-scheme:dark)'):null;"
+  "var N={auto:'dark',dark:'light',light:'auto'};"
+  "function mode(){try{var v=localStorage.theme;"
+  "if(v==='dark'||v==='light')return v}catch(e){}return 'auto'}"
+  "function apply(){var v=mode(),d=v==='dark'||(v==='auto'&&m&&m.matches);"
+  "document.documentElement.setAttribute('data-theme',d?'dark':'light');"
+  "b.textContent=v==='dark'?'深色':v==='light'?'浅色':'自动'}"
+  "b.hidden=false;"
+  "b.onclick=function(){try{localStorage.theme=N[mode()]}catch(e){}apply()};"
+  "if(m&&m.addEventListener)m.addEventListener('change',function(){"
+  "if(mode()==='auto')apply()});"
+  "apply()})()</script>";
+
 static String cfgPage(const KeysForm* form = nullptr) {
   String ssid, pwd;
   loadWifiCreds(ssid, pwd);
 
   String h = F("<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>BindDeckLite</title>"
-    "<style>body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px}"
+    "<title>BindDeckLite</title>");
+  // Before <style> and <body>: the theme is resolved on the first paint.
+  h += THEME_BOOT;
+  h += F("<style>body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px}"
     "input,select{width:100%;padding:6px;box-sizing:border-box}"
     "table{width:100%;border-collapse:collapse}td{padding:3px}"
     ".err{background:#fdecea;border:1px solid #d93025;color:#8c1d18;padding:8px 10px;"
@@ -1132,7 +1182,10 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "#extendBtn{flex:0 1 auto;padding:6px 10px;border:1px solid #1a73e8;"
     "border-radius:6px;background:#fff;color:#1a73e8;font:inherit;font-size:13px;"
     "cursor:pointer;white-space:normal;word-break:break-word;text-align:center}"
-    "#extendBtn:disabled{border-color:#dadce0;color:#80868b;cursor:default}"
+    // One shared disabled style: the three buttons below all grey out the
+    // same way, and an ID selector keeps it above their base rules.
+    "#extendBtn:disabled,#wifiRetryBtn:disabled,#btnWifiScan:disabled{"
+    "border-color:#dadce0;color:#80868b;cursor:default}"
     // WS-610: WiFi status line three states (grey connecting / green ok / red
     // fail) + retry button. The [hidden] re-assert keeps UA [hidden] working
     // against the ID rule (same specificity trap as WS-604).
@@ -1143,7 +1196,6 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "border-radius:6px;background:#fff;color:#1a73e8;font:inherit;font-size:13px;"
     "cursor:pointer;white-space:nowrap}"
     "#wifiRetryBtn[hidden]{display:none}"
-    "#wifiRetryBtn:disabled{border-color:#dadce0;color:#80868b;cursor:default}"
     // WS-631: scan button / hint / result list. The list is a plain <ul> that
     // the script fills with textContent - SSIDs come out of the air and must
     // never reach innerHTML. Rows are 44 px tall (tappable), the name cell
@@ -1154,7 +1206,6 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "#btnWifiScan{display:block;width:100%;box-sizing:border-box;min-height:44px;"
     "padding:8px 12px;border:1px solid #1a73e8;border-radius:6px;background:#fff;"
     "color:#1a73e8;font:inherit;font-size:14px;cursor:pointer}"
-    "#btnWifiScan:disabled{border-color:#dadce0;color:#80868b;cursor:default}"
     ".scanhint{font-size:12px;color:#5f6368;margin:6px 0 0;line-height:1.4;"
     "word-break:break-word}"
     "#wifiScanList{list-style:none;margin:8px 0 0;padding:0;border:1px solid #dadce0;"
@@ -1169,7 +1220,46 @@ static String cfgPage(const KeysForm* form = nullptr) {
     ".scanSsid{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;"
     "white-space:nowrap}"
     ".scanRssi,.scanLock{flex:0 0 auto;color:#5f6368;font-size:12px;white-space:nowrap}"
-    "</style></head><body>");
+    // WS-804: config-page dark overrides only (shared variables, body, links
+    // and the switch button come from the THEME_* constants). Colours only -
+    // no rule here touches size, spacing, display or font size.
+    "[data-theme=dark] input,[data-theme=dark] select,[data-theme=dark] button{"
+    "background:var(--card);color:var(--text);border-color:var(--line)}"
+    "[data-theme=dark] .err{background:#3a1a18;border-color:var(--danger);color:#ffb4ab}"
+    "[data-theme=dark] .bad input{border:2px solid var(--danger);background:#2a1a1a}"
+    "[data-theme=dark] .dbar,[data-theme=dark] #portalClock.urgent{"
+    "background:#33290f;border-color:#7a5b1a;color:#f5d08a}"
+    "[data-theme=dark] #chk,[data-theme=dark] #portalClock,"
+    "[data-theme=dark] #wifiScanList,[data-theme=dark] #wifiScanList li,"
+    "[data-theme=dark] hr{border-color:var(--line)}"
+    "[data-theme=dark] #chk .hint,[data-theme=dark] #chk .note,"
+    "[data-theme=dark] .scanhint,[data-theme=dark] .scanRssi,"
+    "[data-theme=dark] .scanLock,[data-theme=dark] #wifiState.wifi-connecting{"
+    "color:var(--muted)}"
+    "[data-theme=dark] tr.hit{background:#12301f}"
+    "[data-theme=dark] tr.hit td:first-child{box-shadow:inset 3px 0 0 0 var(--ok)}"
+    "[data-theme=dark] td.tag,[data-theme=dark] .scanBars,"
+    "[data-theme=dark] #wifiState.wifi-ok{color:var(--ok)}"
+    "[data-theme=dark] #extendBtn,[data-theme=dark] #wifiRetryBtn,"
+    "[data-theme=dark] #btnWifiScan{background:transparent;border-color:var(--accent);"
+    "color:var(--accent)}"
+    // WS-808: the enabled rule above has the same specificity as the shared
+    // ":disabled" rule and would repaint a greyed-out button in accent, so the
+    // dark disabled state is restated after it.
+    "[data-theme=dark] #extendBtn:disabled,[data-theme=dark] #wifiRetryBtn:disabled,"
+    "[data-theme=dark] #btnWifiScan:disabled{color:var(--muted);"
+    "border-color:var(--line)}"
+    "[data-theme=dark] #wifiState.wifi-fail{color:var(--danger)}"
+    "[data-theme=dark] #wifiScanList li.sel{background:#1b2b45}"
+    // Grey hints are inline styles on the body markup (color:#5f6368 / #888);
+    // an attribute selector reaches them without changing the light output.
+    "[data-theme=dark] [style*='#5f6368'],[data-theme=dark] [style*='#888']{"
+    "color:var(--muted)!important}");
+  h += THEME_VARS;
+  h += THEME_COMMON;
+  h += THEME_BTN_CSS;
+  h += F("</style></head><body>");
+  h += THEME_BTN_HTML;
   if (form && !form->errors.empty()) {
     h += F("<div class='err' role='alert'><b>保存失败，未写入设备：</b><ul>");
     for (const String& e : form->errors) {
@@ -1795,6 +1885,7 @@ static String cfgPage(const KeysForm* form = nullptr) {
          "}).catch(function(){fail('扫描启动失败，请再试一次');});"
          "});"
          "})();</script>");
+  h += THEME_JS;
   h += F("</body></html>");
   return h;
 }
@@ -2099,11 +2190,14 @@ static void setupProvisioning() {
   // the old page. host/test_portal_ota_progress.mjs extracts and runs the
   // script below verbatim, so keep it inside the marked <script> block.
   cfgServer.on("/update", HTTP_GET, []() {
-    cfgServer.send(200, "text/html; charset=utf-8",
-      F("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    // WS-804: the OTA page gets the same inline theme blocks as cfgPage().
+    // Built as a String so the shared constants can be appended; the rendered
+    // bytes are otherwise unchanged.
+    String page = F("<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>BindDeckLite OTA</title>"
-        "<style>*{box-sizing:border-box}"
+        "<title>BindDeckLite OTA</title>");
+    page += THEME_BOOT;
+    page += F("<style>*{box-sizing:border-box}"
         "body{font-family:sans-serif;max-width:440px;margin:24px auto;padding:0 16px}"
         "h2{font-size:20px;margin:0 0 12px}"
         "input[type=file]{width:100%;padding:6px;border:1px solid #dadce0;border-radius:6px}"
@@ -2134,7 +2228,31 @@ static void setupProvisioning() {
         ".card button{background:#1a73e8;color:#fff;border:0}"
         ".card .back{background:#fff;color:#1a73e8;border:1px solid #1a73e8}"
         ".foot{font-size:13px;margin:18px 0 0}"
-        "</style></head><body><h2>固件 OTA 升级</h2>"
+        // WS-804: OTA-page dark overrides only; shared variables / body /
+        // links / switch button live in the THEME_* constants. Colours only.
+        "[data-theme=dark] input[type=file]{background:var(--card);"
+        "border-color:var(--line);color:var(--text)}"
+        "[data-theme=dark] .meta{color:var(--muted)}"
+        "[data-theme=dark] .stat{color:var(--text)}"
+        "[data-theme=dark] .note{color:#f5d08a}"
+        "[data-theme=dark] .steps li{background:#1a2030;color:var(--muted)}"
+        "[data-theme=dark] .steps li.on{background:#1b2b45;color:#8ab4f8}"
+        "[data-theme=dark] .track{background:#242c3d}"
+        "[data-theme=dark] #otaGo:disabled{background:#2a3140;color:#6b7485}"
+        "[data-theme=dark] .card.ok{background:#10291b;border-color:var(--ok);"
+        "color:#9be7b4}"
+        "[data-theme=dark] .card.bad{background:#3a1a18;border-color:var(--danger);"
+        "color:#ffb4ab}"
+        "[data-theme=dark] .card.warn{background:#33290f;border-color:#b06000;"
+        "color:#f5d08a}"
+        "[data-theme=dark] .card .back{background:transparent;color:var(--accent);"
+        "border-color:var(--accent)}");
+    page += THEME_VARS;
+    page += THEME_COMMON;
+    page += THEME_BTN_CSS;
+    page += F("</style></head><body>");
+    page += THEME_BTN_HTML;
+    page += F("<h2>固件 OTA 升级</h2>"
         "<ol class='steps' id='otaSteps'>"
         "<li id='st1' class='on'>1 选择固件</li><li id='st2'>2 上传</li>"
         "<li id='st3'>3 写入与校验</li><li id='st4'>4 结果</li></ol>"
@@ -2279,8 +2397,12 @@ static void setupProvisioning() {
         "if(!busy)return;e.preventDefault();e.returnValue='';});}"
         "syncFile();stage(1);"
         "})();"
-        "</script>"
-        "</body></html>"));
+        // Same switch script as the config page (shared constant).
+        "</script>");
+    page += THEME_JS;
+    page += F("</body></html>");
+    cfgServer.send(200, "text/html; charset=utf-8", page);
+
   });
   cfgServer.on("/update", HTTP_POST,
     []() {
