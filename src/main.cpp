@@ -1182,7 +1182,10 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "#extendBtn{flex:0 1 auto;padding:6px 10px;border:1px solid #1a73e8;"
     "border-radius:6px;background:#fff;color:#1a73e8;font:inherit;font-size:13px;"
     "cursor:pointer;white-space:normal;word-break:break-word;text-align:center}"
-    "#extendBtn:disabled{border-color:#dadce0;color:#80868b;cursor:default}"
+    // One shared disabled style: the three buttons below all grey out the
+    // same way, and an ID selector keeps it above their base rules.
+    "#extendBtn:disabled,#wifiRetryBtn:disabled,#btnWifiScan:disabled{"
+    "border-color:#dadce0;color:#80868b;cursor:default}"
     // WS-610: WiFi status line three states (grey connecting / green ok / red
     // fail) + retry button. The [hidden] re-assert keeps UA [hidden] working
     // against the ID rule (same specificity trap as WS-604).
@@ -1193,7 +1196,6 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "border-radius:6px;background:#fff;color:#1a73e8;font:inherit;font-size:13px;"
     "cursor:pointer;white-space:nowrap}"
     "#wifiRetryBtn[hidden]{display:none}"
-    "#wifiRetryBtn:disabled{border-color:#dadce0;color:#80868b;cursor:default}"
     // WS-631: scan button / hint / result list. The list is a plain <ul> that
     // the script fills with textContent - SSIDs come out of the air and must
     // never reach innerHTML. Rows are 44 px tall (tappable), the name cell
@@ -1204,7 +1206,6 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "#btnWifiScan{display:block;width:100%;box-sizing:border-box;min-height:44px;"
     "padding:8px 12px;border:1px solid #1a73e8;border-radius:6px;background:#fff;"
     "color:#1a73e8;font:inherit;font-size:14px;cursor:pointer}"
-    "#btnWifiScan:disabled{border-color:#dadce0;color:#80868b;cursor:default}"
     ".scanhint{font-size:12px;color:#5f6368;margin:6px 0 0;line-height:1.4;"
     "word-break:break-word}"
     "#wifiScanList{list-style:none;margin:8px 0 0;padding:0;border:1px solid #dadce0;"
@@ -1229,19 +1230,26 @@ static String cfgPage(const KeysForm* form = nullptr) {
     "[data-theme=dark] .dbar,[data-theme=dark] #portalClock.urgent{"
     "background:#33290f;border-color:#7a5b1a;color:#f5d08a}"
     "[data-theme=dark] #chk,[data-theme=dark] #portalClock,"
-    "[data-theme=dark] #wifiScanList,[data-theme=dark] hr{border-color:var(--line)}"
+    "[data-theme=dark] #wifiScanList,[data-theme=dark] #wifiScanList li,"
+    "[data-theme=dark] hr{border-color:var(--line)}"
     "[data-theme=dark] #chk .hint,[data-theme=dark] #chk .note,"
     "[data-theme=dark] .scanhint,[data-theme=dark] .scanRssi,"
-    "[data-theme=dark] .scanLock{color:var(--muted)}"
+    "[data-theme=dark] .scanLock,[data-theme=dark] #wifiState.wifi-connecting{"
+    "color:var(--muted)}"
     "[data-theme=dark] tr.hit{background:#12301f}"
     "[data-theme=dark] tr.hit td:first-child{box-shadow:inset 3px 0 0 0 var(--ok)}"
-    "[data-theme=dark] td.tag{color:var(--ok)}"
+    "[data-theme=dark] td.tag,[data-theme=dark] .scanBars,"
+    "[data-theme=dark] #wifiState.wifi-ok{color:var(--ok)}"
     "[data-theme=dark] #extendBtn,[data-theme=dark] #wifiRetryBtn,"
     "[data-theme=dark] #btnWifiScan{background:transparent;border-color:var(--accent);"
     "color:var(--accent)}"
-    "[data-theme=dark] #wifiState.wifi-ok{color:var(--ok)}"
+    // WS-808: the enabled rule above has the same specificity as the shared
+    // ":disabled" rule and would repaint a greyed-out button in accent, so the
+    // dark disabled state is restated after it.
+    "[data-theme=dark] #extendBtn:disabled,[data-theme=dark] #wifiRetryBtn:disabled,"
+    "[data-theme=dark] #btnWifiScan:disabled{color:var(--muted);"
+    "border-color:var(--line)}"
     "[data-theme=dark] #wifiState.wifi-fail{color:var(--danger)}"
-    "[data-theme=dark] #wifiState.wifi-connecting{color:var(--muted)}"
     "[data-theme=dark] #wifiScanList li.sel{background:#1b2b45}"
     // Grey hints are inline styles on the body markup (color:#5f6368 / #888);
     // an attribute selector reaches them without changing the light output.

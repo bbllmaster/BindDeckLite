@@ -192,6 +192,30 @@ def test_status_colours_are_overridden_for_dark(pages, key):
         assert sel in html, "%s 页深色缺少 %s" % (key, sel)
 
 
+def test_scan_list_rows_and_bars_are_repainted_for_dark(pages):
+    """WS-808：扫描列表的行分隔线与信号格不能留着浅色。
+
+    两者在浅色里各有硬编码颜色（``#f1f3f4`` / ``#188038``），深色块只改了
+    容器和文字，行线与信号格就漏在深底上。断言必须落在
+    ``[data-theme=dark]`` 区间内，浅色规则不算数。
+    """
+    rules = _dark_rules(pages["cfg"])
+    assert "#wifiScanList li" in rules
+    assert ".scanBars" in rules
+
+
+def test_disabled_buttons_stay_grey_in_dark(pages):
+    """WS-808：禁用态不能被深色 accent 规则重新点亮。
+
+    深色的 ``#extendBtn`` / ``#wifiRetryBtn`` / ``#btnWifiScan`` 与共用的
+    ``:disabled`` 规则特异度相同，必须在深色块里再把禁用态灰回来。
+    """
+    rules = _dark_rules(pages["cfg"])
+    for sel in ("#extendBtn:disabled", "#wifiRetryBtn:disabled",
+                "#btnWifiScan:disabled"):
+        assert sel in rules, "深色未覆盖 %s" % sel
+
+
 # --- 偏好存储 / 跟随系统 / 无外链 -----------------------------------------
 
 @pytest.mark.parametrize("key", ["cfg", "ota"])
