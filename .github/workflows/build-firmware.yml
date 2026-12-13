@@ -87,3 +87,45 @@ jobs:
           path: |
             .pio/build/${{ matrix.env }}/*.bin
           if-no-files-found: error
+
+  # WS-811: the c3_dio fallback package is not a PIO env (same app as esp32c3,
+  # only a different bootloader), so nothing in the matrix above would compile
+  # it. Build the 4 MB bl_idf bootloader and assemble the package here so the
+  # new target cannot rot unnoticed between releases.
+  firmware-c3-dio:
+    name: firmware / c3_dio (4 MB IDF bootloader)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install PlatformIO Core and esptool
+        run: |
+          python -m pip install --upgrade pip
+          pip install platformio esptool
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini', 'bl_idf/platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Build the 4 MB C3 bootloader
+        run: pio run -d bl_idf -e idf_4mb
+
+      - name: Build the shared app
+        run: pio run -e esp32c3
+
+      - name: Assemble the c3_dio merged package
+        run: |
+          python tools/build_release.py --target c3_dio --skip-build
+          ls -l dist/merged_binddecklite_c3_dio_v*.bin
+
+      - name: Upload c3_dio package
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-c3_dio
+          path: dist/merged_binddecklite_c3_dio_v*.bin
+          if-no-files-found: error

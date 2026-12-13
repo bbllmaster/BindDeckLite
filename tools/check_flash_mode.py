@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard WS-377: the 16 MB C3 app must use the same flash mode as its bootloader.
+"""Guard WS-377: the C3 app must use the same flash config as its bootloader.
 
 Root cause of the long-standing ``Update.end()`` -> ``read_error(3)`` on 16 MB
 C3 boards (WS-377):
@@ -27,6 +27,12 @@ Confirmed on hardware: with ``board_build.flash_mode = dio`` the driver reports
 This checker fails on the pre-fix tree and on any later change that drops the
 pin or lets the app and bootloader drift apart again.  It reads the production
 configuration files, not a copy of them.
+
+WS-811 extended it to the 4 MB path: ``c3`` and the ``c3_dio`` fallback are
+merged at the frequency declared in ``tools/build_release.py``, so the Arduino
+env that compiles their app (``[env:esp32c3]``) must pin ``board_build.f_flash``
+to the same value.  That makes a bare ``pio run -e esp32c3`` fail the check when
+the pin drifts, instead of finding out only when the package is assembled.
 """
 
 from __future__ import annotations
@@ -37,6 +43,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Read the release target table instead of restating its values here: a plain
+# `pio run -e esp32c3` must fail this check when the app's flash frequency
+# drifts away from what tools/build_release.py merges around it (WS-811).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_release  # noqa: E402
+
 ENV = "esp32c3_16mb"
 #: Every 16 MB board runs the bl_idf bootloader, so these are the values the
 #: app must match.  Keep in sync with bl_idf/sdkconfig.defaults.
@@ -45,6 +57,11 @@ BOOTLOADER = {
     "freq": "40m",
     "size": "16mb",
 }
+
+#: Targets built from an Arduino env: their merged package declares a flash
+#: frequency, and the app image inside it must agree (the second-stage
+#: bootloader takes the runtime flash config from the app header).
+TARGET_ENVS = {"c3": "esp32c3", "c3_dio": "esp32c3"}
 
 
 def env_block(ini: str, name: str) -> str | None:
@@ -73,23 +90,60 @@ def check(root: Path = ROOT) -> list[str]:
 
     ini_path = root / "platformio.ini"
     boot_path = root / "bl_idf" / "sdkconfig.defaults"
+    boot16_path = root / "bl_idf" / "sdkconfig.defaults.16mb"
+    boot4_path = root / "bl_idf" / "sdkconfig.defaults.4mb"
     if not ini_path.is_file():
         return [f"missing {ini_path}"]
     if not boot_path.is_file():
         return [f"missing {boot_path}"]
+    for overlay in (boot16_path, boot4_path):
+        if not overlay.is_file():
+            return [f"missing {overlay}"]
 
     ini = ini_path.read_text(encoding="utf-8")
     boot = boot_path.read_text(encoding="utf-8")
+    boot16 = boot16_path.read_text(encoding="utf-8")
+    boot4 = boot4_path.read_text(encoding="utf-8")
 
-    # 1) the bootloader is the reference, and it must stay DIO/40M/16MB
+    # 1) the bootloader is the reference, and it must stay DIO/40M, with the
+    #    flash size pinned per environment (the overlays are what differ).
     if "CONFIG_ESPTOOLPY_FLASHMODE_DIO=y" not in boot:
         problems.append("bl_idf: bootloader is no longer DIO (CONFIG_ESPTOOLPY_FLASHMODE_DIO)")
     if "CONFIG_ESPTOOLPY_FLASHFREQ_40M=y" not in boot:
         problems.append("bl_idf: bootloader is no longer 40 MHz (CONFIG_ESPTOOLPY_FLASHFREQ_40M)")
-    if "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y" not in boot:
-        problems.append("bl_idf: bootloader is no longer 16 MB (CONFIG_ESPTOOLPY_FLASHSIZE_16MB)")
+    if "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y" not in boot16:
+        problems.append("bl_idf: 16 MB environment no longer pins 16 MB "
+                        "(sdkconfig.defaults.16mb)")
+    if "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y" not in boot4:
+        problems.append("bl_idf: 4 MB environment no longer pins 4 MB "
+                        "(sdkconfig.defaults.4mb)")
 
-    # 2) the app env must match it explicitly
+    # 2) every 4 MB C3 target must be merged at the frequency its Arduino env
+    #    compiles the app at (WS-811). Both checks read the production target
+    #    table, so a drift in either place is caught by a plain `pio run`.
+    for target_name, env_name in TARGET_ENVS.items():
+        target = build_release.TARGETS[target_name]
+        app_block = env_block(ini, env_name)
+        if app_block is None:
+            problems.append(f"platformio.ini: no [env:{env_name}] for target {target_name}")
+            continue
+        app_freq = kv(app_block, "board_build.f_flash")
+        if app_freq is None:
+            problems.append(
+                f"[env:{env_name}] sets no board_build.f_flash, but "
+                f"tools/build_release.py merges {target_name} at "
+                f"{target['flash_freq']}"
+            )
+        else:
+            got = freq_to_token(app_freq)
+            if got != target["flash_freq"]:
+                problems.append(
+                    f"[env:{env_name}] board_build.f_flash = {app_freq!r} ({got}), "
+                    f"but tools/build_release.py merges {target_name} at "
+                    f"{target['flash_freq']}"
+                )
+
+    # 3) the app env must match it explicitly
     block = env_block(ini, ENV)
     if block is None:
         problems.append(f"platformio.ini: no [env:{ENV}] section")
@@ -135,11 +189,12 @@ def main(argv: list[str]) -> int:
     root = Path(argv[1]).resolve() if len(argv) > 1 else ROOT
     problems = check(root)
     if problems:
-        print("FAIL: 16 MB C3 app / bootloader flash configuration mismatch")
+        print("FAIL: C3 app / bootloader flash configuration mismatch")
         for p in problems:
             print(f"  - {p}")
         return 1
-    print(f"OK: [env:{ENV}] matches the bl_idf bootloader (dio/40m/16MB)")
+    print(f"OK: [env:{ENV}] matches the bl_idf bootloader (dio/40m/16MB);")
+    print("    c3 / c3_dio merged frequency matches [env:esp32c3] f_flash")
     return 0
 
 

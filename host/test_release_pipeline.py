@@ -478,3 +478,141 @@ def test_the_build_checks_the_artifact_before_publishing_it():
     assert ".partial" in source
     assert source.index("verify_merged(") < source.index("os.replace(partial")
     assert "os.remove(partial)" in source
+
+
+# --- c3_dio 4 MB DIO 兜底包（WS-811 第 5 项） --------------------------------
+#
+# c3_dio 与 c3 的 app 是同一个 esp32c3 构建，差别只在 bootloader：c3_dio 用
+# bl_idf 的 4 MB 版（ESP-IDF + CONFIG_SPI_FLASH_ROM_IMPL），c3 用 Arduino 自带
+# 的那个。所以这里既断言目标表与自检，也断言 build_idf_bootloader() 真的按目标
+# 校验 bootloader 头的 size —— 否则 4 MB 环境吃到 16 MB 配置时会被静默放行。
+
+C3_DIO = dict(header_offset="0x0", expect_mode="dio", expect_size="4MB")
+
+
+def test_the_c3_dio_target_is_a_4mb_dio_40m_fallback():
+    target = build_release.TARGETS["c3_dio"]
+    assert target["flash_size"] == "4MB"
+    assert target.get("flash_mode") == "dio"
+    assert target["flash_freq"] == "40m"
+    assert target["bootloader_offset"] == "0x0"
+    assert target["boot_app0_offset"] == "0xe000"
+    # Same Arduino app as c3, so the OTA image must not be duplicated.
+    assert target["env"] == build_release.TARGETS["c3"]["env"]
+    assert target.get("ota", True) is False
+
+
+def test_the_c3_dio_image_passes_with_4mb_headers(tmp_path, capsys):
+    path = _merged_bin(tmp_path, app=APP_DIO_40M,
+                       name="merged_binddecklite_c3_dio_v9.9.9.bin")
+    build_release.verify_merged(path, "40m", app_flash=APP_DIO_40M, **C3_DIO)
+    out = capsys.readouterr().out
+    assert "magic ok, mode=dio, size=4MB, freq=40m" in out
+
+
+def test_a_c3_dio_image_with_a_16mb_bootloader_header_fails(tmp_path):
+    """把 c3_dio 的 bootloader 写成 16 MB 头 → 必须失败（烧了会起不来）。"""
+    path = _merged_bin(tmp_path, size="16MB", app=APP_DIO_40M)
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", app_flash=APP_DIO_40M, **C3_DIO)
+    assert "size is 16MB, expected 4MB" in str(exc.value)
+
+
+def _idf_header(test_flash_size):
+    return bytes([
+        build_release.IMAGE_MAGIC, 0x04, 0x02,
+        (build_release.FLASH_SIZE_NAMES[test_flash_size] << 4)
+        | build_release.FLASH_FREQ_NAMES["40m"],
+    ])
+
+
+def test_build_idf_bootloader_accepts_each_size_the_target_asks_for(tmp_path,
+                                                                   monkeypatch):
+    four = tmp_path / "idf_4mb.bin"
+    four.write_bytes(_idf_header("4MB"))
+    sixteen = tmp_path / "idf.bin"
+    sixteen.write_bytes(_idf_header("16MB"))
+
+    monkeypatch.setitem(build_release.IDF_BOOTLOADERS, "4MB",
+                        {"env": "idf_4mb", "path": str(four)})
+    monkeypatch.setitem(build_release.IDF_BOOTLOADERS, "16MB",
+                        {"env": "idf", "path": str(sixteen)})
+
+    assert build_release.build_idf_bootloader(True, "4MB") == str(four)
+    assert build_release.build_idf_bootloader(True, "16MB") == str(sixteen)
+
+
+def test_build_idf_bootloader_rejects_a_16mb_header_for_the_4mb_target(
+        tmp_path, monkeypatch):
+    """4 MB 环境实际吃 16 MB 配置的经典后果：包能打出来但设备起不来。"""
+    path = tmp_path / "wrong.bin"
+    path.write_bytes(_idf_header("16MB"))
+    monkeypatch.setitem(build_release.IDF_BOOTLOADERS, "4MB",
+                        {"env": "idf_4mb", "path": str(path)})
+
+    with pytest.raises(SystemExit) as exc:
+        build_release.build_idf_bootloader(True, "4MB")
+    message = str(exc.value)
+    assert "16MB" in message and "4MB" in message
+    assert "idf_4mb" in message
+
+
+def test_build_idf_bootloader_still_rejects_a_4mb_header_for_16mb(
+        tmp_path, monkeypatch):
+    """16 MB 那条断言不能因为参数化而变松。"""
+    path = tmp_path / "wrong.bin"
+    path.write_bytes(_idf_header("4MB"))
+    monkeypatch.setitem(build_release.IDF_BOOTLOADERS, "16MB",
+                        {"env": "idf", "path": str(path)})
+
+    with pytest.raises(SystemExit) as exc:
+        build_release.build_idf_bootloader(True, "16MB")
+    assert "4MB" in str(exc.value) and "16MB" in str(exc.value)
+
+
+def test_a_failed_merge_removes_the_partial_file(tmp_path, monkeypatch):
+    """esptool 自己抛异常（不是我们的 SystemExit）时也不能留下 .partial。"""
+    partial = tmp_path / "merged.partial"
+    merged = tmp_path / "merged.bin"
+
+    def failing_run(cmd, cwd=None, check=False):
+        partial.write_bytes(b"\xe9")
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(build_release.subprocess, "run", failing_run)
+    target = dict(build_release.TARGETS["c3"])
+    with pytest.raises(subprocess.CalledProcessError):
+        build_release.merge_and_verify(["esptool"], str(partial), str(merged), target)
+    assert not partial.exists(), "merge 失败后 .partial 仍留在 dist/"
+    assert not merged.exists()
+
+
+def test_a_failed_self_check_removes_the_partial_file(tmp_path, monkeypatch):
+    partial = tmp_path / "merged.partial"
+    merged = tmp_path / "merged.bin"
+    partial.write_bytes(b"\xff" * 0x18000)   # no partition magic, no headers
+    monkeypatch.setattr(build_release.subprocess, "run", lambda *a, **k: None)
+    target = dict(build_release.TARGETS["c3_dio"])
+    with pytest.raises(SystemExit):
+        build_release.merge_and_verify(["esptool"], str(partial), str(merged), target)
+    assert not partial.exists()
+    assert not merged.exists()
+
+
+def test_the_production_target_table_is_self_consistent():
+    build_release.validate_targets(build_release.TARGETS)
+
+
+def test_a_c3_dio_target_declared_as_16mb_is_rejected():
+    """merge_bin 会把合并包的头改写成 --flash_size，所以只能查目标表本身。
+
+    把 c3_dio 的 flash_size 写成 16MB（验收里说的「自检故意改坏」）时，
+    4 MB 的 bootloader 会被贴上 16 MB 的头 —— 必须在合并前就失败。
+    """
+    targets = {name: dict(t) for name, t in build_release.TARGETS.items()}
+    targets["c3_dio"]["flash_size"] = "16MB"
+    with pytest.raises(SystemExit) as exc:
+        build_release.validate_targets(targets)
+    message = str(exc.value)
+    assert "c3_dio" in message
+    assert "4MB" in message and "16MB" in message
