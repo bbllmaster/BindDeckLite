@@ -84,19 +84,26 @@ pio run -e esp32dev -t upload
 
 > **Flash 容量必须匹配**：分区表里任何分区的结束地址超过芯片实际容量，bootloader 会判定整张表无效并静默复位（Arduino 2.0.17 的 bootloader 日志级别为 None）。4 MB 表含 `app1@0x200000`，C3 只支持 **4 MB** 与 **16 MB** 两种版本；**2 MB 模块已不再支持**（`esp32c3_2mb` 环境与对应发布产物已移除）。
 
-### 16 MB 模块的 bootloader
+### 16 MB 模块与 DIO 兜底包的 bootloader
 
-Arduino 自带的 bootloader 是按 4 MB flash 编译的，16 MB 模块会静默复位（WS-278）。
-`bl_idf/` 用同一套 ESP-IDF 5.5.5 单独构建 16 MB bootloader（`CONFIG_SPI_FLASH_ROM_IMPL=y`、
-16 MB flash 头、DIO 40 MHz）：
+Arduino 自带的 bootloader 是按 4 MB flash 编译的，16 MB 模块会静默复位（WS-278）；
+4 MB 的 DIO 批次也可能起不来（WS-811）。`bl_idf/` 用同一套 ESP-IDF 5.5.5
+（`CONFIG_SPI_FLASH_ROM_IMPL=y`、DIO 40 MHz）构建两种 flash 尺寸的 bootloader，
+仍然只有一份 `src/main.c` / CMake 工程，只有环境不同：
 
 ```bash
-pio run -d bl_idf -e idf        # -> bl_idf/.pio/build/idf/bootloader.bin
+pio run -d bl_idf -e idf        # 16 MB -> bl_idf/.pio/build/idf/bootloader.bin
+pio run -d bl_idf -e idf_4mb    # 4 MB  -> bl_idf/.pio/build/idf_4mb/bootloader.bin
 ```
 
-`tools/build_release.py` 打包 `c3_16mb` 的 merged 镜像时会自动构建并使用它，并校验镜像头
-确实是 16 MB；`pio run -e esp32c3_16mb -t upload` 仍会用 Arduino 自带的 4 MB bootloader，
-**16 MB 板请刷 merged 包**（从 `0x0` 写入）。
+flash 尺寸只写在 overlay 文件 `bl_idf/sdkconfig.defaults.16mb` / `sdkconfig.defaults.4mb`
+里（由各环境的 `board_build.cmake_extra_args` 传入 `SDKCONFIG_DEFAULTS`），其余设置共用
+`bl_idf/sdkconfig.defaults`；解析后的完整配置 `sdkconfig.idf` / `sdkconfig.idf_4mb`
+同样入库，保证 bootloader 字节可复现。
+
+`tools/build_release.py` 打包 `c3_16mb` 与 `c3_dio` 的 merged 镜像时会自动构建并使用
+对应的 bootloader，并校验镜像头确实是 16 MB / 4 MB；`pio run -e esp32c3_16mb -t upload`
+仍会用 Arduino 自带的 4 MB bootloader，**16 MB 板请刷 merged 包**（从 `0x0` 写入）。
 
 ### 发布包
 
@@ -109,10 +116,11 @@ python tools/build_release.py
 | 文件 | 内容 | 用途 |
 |------|------|------|
 | `merged_binddecklite_esp32_vX.Y.Z.bin` | DIO · 40 MHz（app 镜像同参数） | 经典 ESP32 整片烧录，从 `0x0` 写入 |
-| `merged_binddecklite_c3_vX.Y.Z.bin` | **DIO · 40 MHz** | C3 4 MB 整片烧录，从 `0x0` 写入 |
+| `merged_binddecklite_c3_vX.Y.Z.bin` | **DIO · 40 MHz** | C3 4 MB 整片烧录，从 `0x0` 写入（默认包） |
+| `merged_binddecklite_c3_dio_vX.Y.Z.bin` | DIO · 40 MHz · 4 MB IDF bootloader | **仅当默认 `c3` 包无法启动时使用**（DIO flash 批次），从 `0x0` 写入 |
 | `merged_binddecklite_c3_16mb_vX.Y.Z.bin` | DIO · 40 MHz · 16 MB 头 | C3 16 MB 整片烧录，从 `0x0` 写入 |
 | `ota_binddecklite_esp32_vX.Y.Z.bin` | app-only | 经典 ESP32 设备内 OTA |
-| `ota_binddecklite_c3_vX.Y.Z.bin` | app-only | C3 4 MB 设备内 OTA |
+| `ota_binddecklite_c3_vX.Y.Z.bin` | app-only | C3 4 MB 设备内 OTA（`c3` / `c3_dio` 通用） |
 | `ota_binddecklite_c3_16mb_vX.Y.Z.bin` | app-only | C3 16 MB 设备内 OTA |
 
 ```bash
@@ -135,6 +143,11 @@ merged merged_binddecklite_c3_v1.3.15.bin: magic ok, mode=dio, size=4MB, freq=40
   0x0 header: mode=dio size=4MB freq=40m
   0x10000 app:    mode=dio size=4MB freq=40m
 ```
+
+**`c3_dio` 是兜底包，不是默认包**：它与 `c3` 的 app 完全相同，只是把 bootloader 换成
+`bl_idf` 的 4 MB ESP-IDF 版。请先试默认 `c3`（40 MHz）；只有仍出现
+`partition 0 invalid magic` 反复重启时，才改烧 `merged_binddecklite_c3_dio_*.bin`
+（同样从 `0x0` 整片写入）。两者共用 `ota_binddecklite_c3_*.bin`，设备内 OTA 不受影响。
 
 ### 配网 / OTA 模式
 
@@ -379,7 +392,7 @@ schtasks /delete /tn BindDeckLite /f      :: 删掉计划任务
 固件与上位机按版本号发布：每个版本的 merged / OTA 包、SHA256 与版本说明统一记录在项目的**滚动固件发布任务**下，源码提交与版本号一一对应。
 
 - 固件版本：`src/main.cpp` 的 `FW_VERSION`
-- 发布流程：改版本号 → `python tools/build_release.py` → 提交代码 → 把 `dist/` 里的 4 个 bin 追加到发布任务
+- 发布流程：改版本号 → `python tools/build_release.py` → 提交代码 → 把 `dist/` 里的 7 个 bin（4 merged + 3 ota）追加到发布任务
 
 ## 许可
 

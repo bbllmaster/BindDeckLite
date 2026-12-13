@@ -42,10 +42,12 @@ def run_checker(root: Path) -> subprocess.CompletedProcess:
 
 
 def copy_config(root: Path) -> Path:
-    """Copy just the two files the checker reads into a scratch tree."""
+    """Copy just the files the checker reads into a scratch tree."""
     (root / "bl_idf").mkdir(parents=True)
     shutil.copy(REPO / "platformio.ini", root / "platformio.ini")
-    shutil.copy(REPO / "bl_idf" / "sdkconfig.defaults", root / "bl_idf" / "sdkconfig.defaults")
+    for name in ("sdkconfig.defaults", "sdkconfig.defaults.16mb",
+                 "sdkconfig.defaults.4mb"):
+        shutil.copy(REPO / "bl_idf" / name, root / "bl_idf" / name)
     return root
 
 
@@ -121,3 +123,30 @@ def test_frequency_drift_fails(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_c3_merged_frequency_drift_fails(tmp_path):
+    """WS-811: c3 / c3_dio 的合并频率必须等于 [env:esp32c3] 的 f_flash。
+
+    `pio run -e esp32c3` 只编 app，合并频率在 tools/build_release.py 里。两边
+    漂开时 app 头与合并包声明不一致（第二阶段 bootloader 按 app 头跑），必须
+    在跑单测时就拦住，而不是等打包。
+    """
+    root = copy_config(tmp_path)
+    ini = (root / "platformio.ini").read_text(encoding="utf-8")
+    match = re.search(r"^\[env:esp32c3\].*?(?=^\[|\Z)", ini, re.S | re.M)
+    assert match, "platformio.ini 里没有 [env:esp32c3]"
+    block = match.group(0)
+    mutated_block = block.replace(
+        "board_build.f_flash = 40000000L", "board_build.f_flash = 80000000L", 1
+    )
+    assert mutated_block != block, "[env:esp32c3] 不再 pin f_flash"
+    (root / "platformio.ini").write_text(
+        ini.replace(block, mutated_block, 1), encoding="utf-8"
+    )
+
+    res = run_checker(root)
+    assert res.returncode == 1, res.stdout
+    assert "esp32c3" in res.stdout
+    assert "80m" in res.stdout
+    assert "c3_dio" in res.stdout

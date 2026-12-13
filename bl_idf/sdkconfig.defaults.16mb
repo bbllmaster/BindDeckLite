@@ -1,0 +1,4 @@
+# 16 MB C3 modules (default for bl_idf -e idf). Overlay on sdkconfig.defaults:
+# only the flash size belongs here, everything else is shared.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"

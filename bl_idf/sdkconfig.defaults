@@ -1,6 +1,14 @@
+# Shared settings for both bl_idf environments (16 MB C3 and 4 MB C3).
+#
+# Flash size is the one thing that differs per environment, so it lives in the
+# per-environment overlays sdkconfig.defaults.16mb / sdkconfig.defaults.4mb,
+# which each env passes as an extra SDKCONFIG_DEFAULTS file (platformio.ini).
+# The resolved config is written per env to sdkconfig.idf (16 MB) and
+# sdkconfig.idf_4mb (4 MB); both are checked in so the bootloader bytes stay
+# reproducible. tools/build_release.py asserts the bootloader header size per
+# target, so a stale or mismatched config fails the build instead of shipping
+# a package that cannot boot.
 CONFIG_SPI_FLASH_ROM_IMPL=y
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
 CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y

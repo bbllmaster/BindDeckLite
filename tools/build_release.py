@@ -10,7 +10,7 @@ Usage:
   python tools/build_release.py [--skip-build] [--target <name> ...]
 
   --target may be given several times to build only the chosen targets
-  (esp32 | c3 | c3_16mb); default = all. The flag lets CI build a
+  (esp32 | c3 | c3_dio | c3_16mb); default = all. The flag lets CI build a
   single target without re-running the whole matrix, e.g. after a targeted
   change to one partition table.
 
@@ -34,8 +34,19 @@ DIST = os.path.join(ROOT, "dist")
 PIO_HOME = os.path.expanduser("~/.platformio")
 
 # Built by bl_idf (ESP-IDF 5.x): the stock Arduino bootloader is compiled for
-# 4 MB flash, which the 16 MB C3 module rejects (WS-278/WS-279).
-IDF_BOOTLOADER = os.path.join(ROOT, "bl_idf", ".pio", "build", "idf", "bootloader.bin")
+# 4 MB flash, which the 16 MB C3 module rejects (WS-278/WS-279). The 4 MB entry
+# is the same project with a 4 MB flash header - it backs the c3_dio fallback
+# package for DIO batches whose stock bootloader cannot boot (WS-811).
+IDF_BOOTLOADERS = {
+    "16MB": {
+        "env": "idf",
+        "path": os.path.join(ROOT, "bl_idf", ".pio", "build", "idf", "bootloader.bin"),
+    },
+    "4MB": {
+        "env": "idf_4mb",
+        "path": os.path.join(ROOT, "bl_idf", ".pio", "build", "idf_4mb", "bootloader.bin"),
+    },
+}
 
 TARGETS = {
     "esp32": {
@@ -55,9 +66,11 @@ TARGETS = {
     # on a batch of DIO parts with "partition 0 invalid magic number" — the
     # bootloader ran but could not read 0x8000 reliably. The 16 MB path had
     # already been pinned to 40 MHz for the same reason; this makes the 4 MB
-    # package conservative too, and matches [env:esp32c3] in platformio.ini
-    # (board_build.f_flash = 40000000L + flash_mode = dio), so the app image
-    # header carries the same values the merged bootloader header declares.
+    # package conservative too, and matches [env:esp32c3] in platformio.ini,
+    # which pins both board_build.f_flash = 40000000L and
+    # board_build.flash_mode = dio (the latter added by WS-811 so the app no
+    # longer inherits the board default), so the app image header carries the
+    # same values the merged bootloader header declares.
     "c3": {
         "env": "esp32c3",
         "chip": "esp32c3",
@@ -81,7 +94,28 @@ TARGETS = {
         "app_flash_size": "16MB",
         "bootloader_offset": "0x0",
         "boot_app0_offset": "0xe000",
-        "bootloader": IDF_BOOTLOADER,
+        "bootloader": IDF_BOOTLOADERS["16MB"]["path"],
+        "bootloader_size": "16MB",
+    },
+    # Fallback package for 4 MB C3 boards with a DIO flash batch that cannot
+    # boot the stock Arduino bootloader (WS-811): the same app as "c3", but
+    # merged with the 4 MB ESP-IDF bootloader (bl_idf -e idf_4mb) instead of
+    # the Arduino one. It is additive: "c3" stays the default package, and the
+    # OTA image is not duplicated because the app bytes are identical.
+    "c3_dio": {
+        "env": "esp32c3",
+        "chip": "esp32c3",
+        "name": "c3_dio",
+        "flash_freq": "40m",
+        "flash_mode": "dio",
+        "flash_size": "4MB",
+        "app_flash_mode": "dio",
+        "app_flash_size": "4MB",
+        "bootloader_offset": "0x0",
+        "boot_app0_offset": "0xe000",
+        "bootloader": IDF_BOOTLOADERS["4MB"]["path"],
+        "bootloader_size": "4MB",
+        "ota": False,   # same app as c3 -> the c3 OTA package covers both
     },
 }
 
@@ -321,25 +355,36 @@ def find_boot_app0() -> str:
     return path
 
 
-def build_idf_bootloader(skip_build: bool) -> str:
-    """Return the custom 16 MB bootloader, building bl_idf when needed."""
+def build_idf_bootloader(skip_build: bool, flash_size: str = "16MB") -> str:
+    """Return the bl_idf bootloader built for *flash_size* (``16MB``/``4MB``).
+
+    Both sizes come from the same ESP-IDF project, only the environment (and
+    with it the flash header) differs. The header is asserted here so a stale
+    or wrong sdkconfig can never be merged into a package: the 16 MB boards
+    need a 16 MB header, the 4 MB DIO fallback needs 4 MB.
+    """
+    info = IDF_BOOTLOADERS[flash_size]
+    path = info["path"]
+    env = info["env"]
     if not skip_build:
-        print("==> building 16 MB bootloader (bl_idf, ESP-IDF 5.x)")
-        subprocess.run(["pio", "run", "-d", "bl_idf", "-e", "idf"], cwd=ROOT, check=True)
-    if not os.path.isfile(IDF_BOOTLOADER):
+        print(f"==> building {flash_size} C3 bootloader (bl_idf, ESP-IDF 5.x, env {env})")
+        subprocess.run(["pio", "run", "-d", "bl_idf", "-e", env], cwd=ROOT, check=True)
+    if not os.path.isfile(path):
         raise SystemExit(
             "custom bootloader missing: %s\n"
-            "run `pio run -d bl_idf -e idf` first (or drop --skip-build)" % IDF_BOOTLOADER
+            "run `pio run -d bl_idf -e %s` first (or drop --skip-build)"
+            % (path, env)
         )
-    with open(IDF_BOOTLOADER, "rb") as f:
+    with open(path, "rb") as f:
         hdr = f.read(4)
     size = FLASH_SIZE_CODES.get(hdr[3] >> 4, "unknown")
-    if size != "16MB":
+    if size != flash_size:
         raise SystemExit(
-            "%s has a %s flash header - rebuild bl_idf with "
-            "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y" % (IDF_BOOTLOADER, size)
+            "%s has a %s flash header - expected %s; rebuild bl_idf with "
+            "CONFIG_ESPTOOLPY_FLASHSIZE_%s=y (pio run -d bl_idf -e %s)"
+            % (path, size, flash_size, flash_size.upper(), env)
         )
-    return IDF_BOOTLOADER
+    return path
 
 
 def _parse_args(argv):
@@ -368,6 +413,51 @@ def _select_targets(wanted):
     return {w: TARGETS[w] for w in wanted}
 
 
+def validate_targets(targets: dict) -> None:
+    """Reject a target whose table contradicts itself.
+
+    ``merge_bin`` rewrites the bootloader header to the ``--flash_size`` we
+    pass, so the merged self-check alone cannot tell a 4 MB bootloader from a
+    16 MB one. The size the bootloader is built for (``bootloader_size``) must
+    therefore be the same size the merged image declares - otherwise a typo in
+    the table would ship a package whose header lies about its bootloader.
+    """
+    for name, t in targets.items():
+        if "bootloader_size" not in t:
+            continue
+        want = t.get("flash_size", "4MB")
+        if t["bootloader_size"] != want:
+            raise SystemExit(
+                "target %s: bootloader was built for %s but the merged image is "
+                "declared as %s" % (name, t["bootloader_size"], want)
+            )
+
+
+def merge_and_verify(cmd, partial: str, merged: str, target: dict) -> None:
+    """Run esptool ``merge_bin``, self-check the artifact, move it into dist/.
+
+    The scratch ``.partial`` file is removed in ``finally``: our own
+    ``SystemExit`` was already handled, but esptool can fail on its own (bad
+    offset, unreadable input, ...) and that used to leave a half-written image
+    in ``dist/`` looking like a release package.
+    """
+    try:
+        subprocess.run(cmd, cwd=ROOT, check=True)
+        verify_merged(
+            partial, target["flash_freq"],
+            expect_mode=target.get("flash_mode", "dio"),
+            expect_size=target.get("flash_size", "4MB"),
+            header_offset=target["bootloader_offset"],
+            app_flash=((target["app_flash_mode"], target["app_flash_size"],
+                        target["flash_freq"])
+                       if target.get("app_flash_mode") else None),
+        )
+        os.replace(partial, merged)
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
 def main():
     args = _parse_args(sys.argv[1:])
     skip_build = args.skip_build
@@ -376,10 +466,15 @@ def main():
     esptool_cmd = find_esptool()
     ensure_framework()
     boot_app0 = find_boot_app0()
-    # Built once, used by the 16 MB image only.
-    build_idf_bootloader(skip_build)
+    targets = _select_targets(args.target)
+    validate_targets(targets)
+    # Build each IDF bootloader the selected targets need, once (16 MB for
+    # c3_16mb, 4 MB for the c3_dio fallback).
+    for size in IDF_BOOTLOADERS:
+        if any(t.get("bootloader_size") == size for t in targets.values()):
+            build_idf_bootloader(skip_build, size)
 
-    for target, t in _select_targets(args.target).items():
+    for target, t in targets.items():
         build_dir = os.path.join(ROOT, ".pio", "build", t["env"])
         if not skip_build:
             print(f"==> building {t['env']}")
@@ -411,27 +506,15 @@ def main():
         if t["boot_app0_offset"]:
             cmd[-2:-2] = [t["boot_app0_offset"], boot_app0]
         print("==> merging", os.path.basename(merged))
-        subprocess.run(cmd, cwd=ROOT, check=True)
+        merge_and_verify(cmd, partial, merged, t)
 
-        try:
-            verify_merged(
-                partial, t["flash_freq"],
-                expect_mode=t.get("flash_mode", "dio"),
-                expect_size=t.get("flash_size", "4MB"),
-                header_offset=t["bootloader_offset"],
-                app_flash=((t["app_flash_mode"], t["app_flash_size"],
-                            t["flash_freq"])
-                           if t.get("app_flash_mode") else None),
-            )
-        except SystemExit:
-            if os.path.exists(partial):
-                os.remove(partial)
-            raise
-        os.replace(partial, merged)
-
-        ota = os.path.join(DIST, f"ota_binddecklite_{t['name']}_v{version}.bin")
-        shutil.copyfile(app, ota)
-        print(f"    {merged}\n    {ota}")
+        if t.get("ota", True):
+            ota = os.path.join(DIST, f"ota_binddecklite_{t['name']}_v{version}.bin")
+            shutil.copyfile(app, ota)
+            print(f"    {merged}\n    {ota}")
+        else:
+            print("    %s\n    (no OTA image: same app as the c3 package, "
+                  "ota_binddecklite_c3_*.bin covers this board too)" % merged)
 
     print(f"\nDone. version={version}, output: {DIST}")
 
