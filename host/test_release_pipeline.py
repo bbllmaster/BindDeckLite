@@ -338,3 +338,143 @@ def test_the_manifest_script_writes_valid_json(tmp_path):
     assert data["app"]["version"] == "1.5.0"
     assert data["published_at"] == "2026-11-04T00:00:00Z"
     assert set(data["firmware"]) == {"esp32dev", "esp32c3", "esp32c3_16mb"}
+
+
+# --- merged 包自检（WS-811） -------------------------------------------------
+#
+# 这一节的动机是一次真机故障：C3 4 MB 的 DIO 批次烧了 80 MHz 的 merged 包之后
+# 反复重启，bootloader 读 0x8000 拿到 0xfcdf 而不是分区表 magic。自检如果不
+# 真读字节、只打印一句话，这类包还会照样发出去 —— 所以下面的用例全部构造真的
+# bin 文件，再从**生产函数** ``build_release.verify_merged`` 走一遍。
+
+import build_release  # noqa: E402
+
+C3 = dict(header_offset="0x0", expect_mode="dio", expect_size="4MB")
+APP_DIO_40M = ("dio", "4MB", "40m")
+
+
+def _merged_bin(tmp_path, *, ptable=b"\xAA\x50", mode="dio", size="4MB",
+                freq="40m", header=0x0, app=None,
+                name="merged_binddecklite_c3_v9.9.9.bin"):
+    """构造一个假的 merged 包：0xFF 填充，指定位置写镜像头与分区表 magic。
+
+    分区表 magic 落盘是 ``AA 50``（uint16 常量 0x50AA 的小端），不是 ``50 AA`` ——
+    真机的 partitions.bin 前 4 字节是 ``aa 50 01 02``。
+    """
+    data = bytearray(b"\xff" * (0x18000))
+    data[header:header + 4] = bytes([
+        build_release.IMAGE_MAGIC, 0x04,
+        build_release.FLASH_MODE_NAMES[mode],
+        (build_release.FLASH_SIZE_NAMES[size] << 4)
+        | build_release.FLASH_FREQ_NAMES[freq],
+    ])
+    data[0x8000:0x8000 + len(ptable)] = ptable
+    if app:
+        app_mode, app_size, app_freq = app
+        data[0x10000:0x10004] = bytes([
+            build_release.IMAGE_MAGIC, 0x04,
+            build_release.FLASH_MODE_NAMES[app_mode],
+            (build_release.FLASH_SIZE_NAMES[app_size] << 4)
+            | build_release.FLASH_FREQ_NAMES[app_freq],
+        ])
+    path = tmp_path / name
+    path.write_bytes(bytes(data))
+    return path
+
+
+def test_the_c3_target_is_40mhz_dio():
+    """回归点：c3 目标必须是 40m（80m 就是本次故障包的频率）。"""
+    target = build_release.TARGETS["c3"]
+    assert target["flash_freq"] == "40m"
+    assert target.get("flash_mode", "dio") == "dio"
+    # 16 MB 路径早就因为同样的原因取 40m，两条路径现在一致。
+    assert build_release.TARGETS["c3_16mb"]["flash_freq"] == "40m"
+
+
+def test_every_target_declares_what_its_app_header_must_say():
+    """每个目标都要能被自检：app 头的 mode/size 必须写进目标表。"""
+    for name, target in build_release.TARGETS.items():
+        assert target.get("app_flash_mode"), name
+        assert target.get("app_flash_size"), name
+        assert target["flash_freq"] in build_release.FLASH_FREQ_NAMES, name
+
+
+def test_a_correct_merged_image_passes(tmp_path, capsys):
+    """magic + 头都对 → 通过，并且把 mode/size/freq 打进构建日志。"""
+    path = _merged_bin(tmp_path, app=APP_DIO_40M)
+    build_release.verify_merged(path, "40m", app_flash=APP_DIO_40M, **C3)
+    out = capsys.readouterr().out
+    assert "magic ok, mode=dio, size=4MB, freq=40m" in out
+    assert "app:    mode=dio size=4MB freq=40m" in out
+
+
+def test_a_partition_table_with_the_wrong_magic_fails(tmp_path):
+    """0x8000 不是 50 AA → 就是「partition 0 invalid magic」那个故障。"""
+    # 真机日志的 0xfcdf 是 uint32，落盘字节是 df fc（小端）。
+    path = _merged_bin(tmp_path, ptable=b"\xdf\xfc")
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", **C3)
+    message = str(exc.value)
+    assert "partition table" in message
+    assert "0x50AA" in message
+    assert "AA 50" in message
+    assert "DFFC" in message
+
+
+def test_an_80mhz_header_fails_the_check(tmp_path):
+    """包内头写着 80 MHz 而目标是 40 MHz → 构建必须失败。"""
+    path = _merged_bin(tmp_path, freq="80m")
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", **C3)
+    assert "freq is 80m, expected 40m" in str(exc.value)
+
+
+def test_a_wrong_mode_fails_the_check(tmp_path):
+    path = _merged_bin(tmp_path, mode="qio")
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", **C3)
+    assert "mode is qio, expected dio" in str(exc.value)
+
+
+def test_the_classic_esp32_header_is_read_at_0x1000(tmp_path):
+    """esp32 的 bootloader 在 0x1000，不能照搬 C3 的 0x0 偏移。"""
+    path = _merged_bin(tmp_path, header=0x1000)
+    build_release.verify_merged(path, "40m", header_offset="0x1000", **
+                                {"expect_mode": "dio", "expect_size": "4MB"})
+    # 用 C3 的偏移去读同一个包 → 大写开头是 0xFF 填充，没有镜像头。
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", **C3)
+    assert "no ESP image header" in str(exc.value)
+
+
+def test_a_missing_app_header_is_reported_against_the_app(tmp_path):
+    """app 头缺失时，报错必须点名 app，而不是让人去查 bootloader。"""
+    path = _merged_bin(tmp_path)  # 0x10000 处只有 0xFF
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", app_flash=APP_DIO_40M, **C3)
+    assert "app header @0x10000" in str(exc.value)
+
+
+def test_an_app_header_left_at_80mhz_fails(tmp_path):
+    """40 MHz 的 bootloader 交接给 80 MHz 的 app = 同样的读不稳问题。"""
+    path = _merged_bin(tmp_path, app=("dio", "4MB", "80m"))
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", app_flash=APP_DIO_40M, **C3)
+    assert "app header" in str(exc.value)
+
+
+def test_a_truncated_file_fails_instead_of_raising_indexerror(tmp_path):
+    path = tmp_path / "merged_binddecklite_c3_v9.9.9.bin"
+    path.write_bytes(b"\xe9\x04")
+    with pytest.raises(SystemExit) as exc:
+        build_release.verify_merged(path, "40m", **C3)
+    assert "merged image check FAILED" in str(exc.value)
+
+
+def test_the_build_checks_the_artifact_before_publishing_it():
+    """自检必须跑在落盘前，且失败时删掉半成品（不能留下像样的包）。"""
+    source = _read(os.path.join(ROOT, "tools", "build_release.py"))
+    assert "verify_merged(" in source
+    assert ".partial" in source
+    assert source.index("verify_merged(") < source.index("os.replace(partial")
+    assert "os.remove(partial)" in source
