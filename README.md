@@ -106,16 +106,34 @@ python tools/build_release.py
 
 输出到 `dist/`：
 
-| 文件 | 用途 |
-|------|------|
-| `merged_binddecklite_esp32_vX.Y.Z.bin` | 经典 ESP32 整片烧录，从 `0x0` 写入 |
-| `merged_binddecklite_c3_vX.Y.Z.bin` | C3 整片烧录，从 `0x0` 写入 |
-| `ota_binddecklite_esp32_vX.Y.Z.bin` | 经典 ESP32 OTA / app-only |
-| `ota_binddecklite_c3_vX.Y.Z.bin` | C3 OTA / app-only |
+| 文件 | 内容 | 用途 |
+|------|------|------|
+| `merged_binddecklite_esp32_vX.Y.Z.bin` | DIO · 40 MHz（app 镜像同参数） | 经典 ESP32 整片烧录，从 `0x0` 写入 |
+| `merged_binddecklite_c3_vX.Y.Z.bin` | **DIO · 40 MHz** | C3 4 MB 整片烧录，从 `0x0` 写入 |
+| `merged_binddecklite_c3_16mb_vX.Y.Z.bin` | DIO · 40 MHz · 16 MB 头 | C3 16 MB 整片烧录，从 `0x0` 写入 |
+| `ota_binddecklite_esp32_vX.Y.Z.bin` | app-only | 经典 ESP32 设备内 OTA |
+| `ota_binddecklite_c3_vX.Y.Z.bin` | app-only | C3 4 MB 设备内 OTA |
+| `ota_binddecklite_c3_16mb_vX.Y.Z.bin` | app-only | C3 16 MB 设备内 OTA |
 
 ```bash
 esptool.py --chip esp32   write_flash 0x0 merged_binddecklite_esp32_v1.0.0.bin
 esptool.py --chip esp32c3 write_flash 0x0 merged_binddecklite_c3_v1.0.0.bin
+```
+
+> **`ota_*.bin` 只能走设备内 OTA**（配网页 / 上位机「固件更新」），**不能**从 `0x0` 烧：
+> 它是 app-only 镜像，`0x8000` 处没有分区表，整片写入后 bootloader 会报
+> `partition 0 invalid magic number` 并反复重启。整片烧录只认 `merged_*.bin`。
+
+**C3 4 MB 用 40 MHz 而不是 80 MHz**（WS-811）：部分 DIO 批次在 80 MHz 下读不稳，
+表现为 bootloader 起来后读 `0x8000` 拿到错位数据、分区表校验失败并重启。
+`tools/build_release.py` 现在把 `c3` 目标的合并包固定为 DIO · 40 MHz，并在打包后
+自检 `0x8000` 的分区表 magic（`AA 50`）与镜像头里的 mode/size/freq，与目标表不符
+直接失败、不产出 `dist/` 文件，构建日志会打印：
+
+```
+merged merged_binddecklite_c3_v1.3.15.bin: magic ok, mode=dio, size=4MB, freq=40m
+  0x0 header: mode=dio size=4MB freq=40m
+  0x10000 app:    mode=dio size=4MB freq=40m
 ```
 
 ### 配网 / OTA 模式

@@ -20,6 +20,7 @@ files, they never re-implement the rules.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -101,10 +102,17 @@ def test_frequency_drift_fails(tmp_path):
     """20 MHz was tried on hardware and is not the fix; drift must be rejected."""
     root = copy_config(tmp_path)
     ini = (root / "platformio.ini").read_text(encoding="utf-8")
-    mutated = ini.replace(
+    # WS-811 added a second 40 MHz pin ([env:esp32c3]); mutate only the 16 MB
+    # block, otherwise this drifts the wrong env and the checker rightly passes.
+    match = re.search(r"^\[env:esp32c3_16mb\].*?(?=^\[|\Z)", ini, re.S | re.M)
+    block = match.group(0)
+    mutated_block = block.replace(
         "board_build.f_flash = 40000000L", "board_build.f_flash = 20000000L", 1
     )
-    (root / "platformio.ini").write_text(mutated, encoding="utf-8")
+    assert mutated_block != block, "16 MB env no longer pins f_flash"
+    (root / "platformio.ini").write_text(
+        ini.replace(block, mutated_block, 1), encoding="utf-8"
+    )
 
     res = run_checker(root)
     assert res.returncode == 1, res.stdout

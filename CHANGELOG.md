@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 固件：C3 4 MB 合并包降到 DIO 40 MHz，构建期拦住参数不对的包 — 2026-12-13（WS-811）
+
+C3 4 MB 的 DIO 批次烧完 v1.4.0 Release 里那个建好的 merged 包后反复重启：`partition 0 invalid magic number 0xfcdf`。bootloader 起来了、却在读 `0x8000` 时拿到错位数据——包内声明的 80 MHz 在这批 DIO 闪存上读不稳，而同一份 `platformio.ini` 的编译期频率是 40 MHz。16 MB 路径早就为同样原因取 40 MHz，4 MB 路径一直没跟上。
+
+- `tools/build_release.py` 的 `c3` 目标改为 **DIO · 40 MHz**，与 `c3_16mb` 和编译期默认一致；`platformio.ini` 的 `[env:esp32c3]` 显式钉 `board_build.f_flash = 40000000L`，否则 app 镜像头仍是 80 MHz，bootloader 交接后又把频率升回 80 MHz。
+- 新增合并包自检 `verify_merged()`：读 `0x8000` 的分区表 magic（必须是 `AA 50`，即 `0x50AA`），解析 bootloader 头（C3 在 `0x0`、经典 ESP32 在 `0x1000`）与 app 头（`0x10000`）里的 flash mode/size/freq，任一与目标表不符就以非零退出、删掉半成品，`dist/` 里不会出现这个包。
+- 三个目标（`esp32` / `c3` / `c3_16mb`）都跑自检，构建日志逐包打印 `magic ok, mode=…, size=…, freq=…`，以后对账不用拆包。
+- README 的发布包表补齐 `c3_16mb` 两行与各包的 flash 参数，并写明 **`ota_*.bin` 只能设备内 OTA，不能从 `0x0` 烧**。
+- 应用代码、分区表布局、BLE / 串口 / UDP 协议、OTA 流程均无改动。
+- **回归**：`cd host && python -m pytest test_release_pipeline.py -q`（新增 11 条用例，修复前全红）。
+- **真机验证待用户**：新 c3 merged 包从 `0x0` 重烧 DIO 设备，串口不再出现 `partition 0 invalid magic` 才算根因确认。
+
+
 ## 上位机：按键页「按键自检」，每个输入累计次数 + 没按过的行空心环 — 2026-12-06（WS-782）
 
 按键行唯一的回执是 0.9 秒的闪烁（`last_press` 单槽位 + 1.2 秒轮询）：连按两颗时前一颗已被覆盖，单颗也有约 1/4 的概率整轮落在窗口外。刚焊完 9 颗键或改过引脚的人分不清「这颗没接通」和「没看到它亮」，于是去拆线重焊。
