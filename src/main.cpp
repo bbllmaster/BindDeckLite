@@ -53,7 +53,7 @@
 
 // === Identity =============================================================
 
-#define FW_VERSION "1.3.15"  // WS-707: 手动休眠 CMD:SLEEPNOW（回 SLEEP:ok / SLEEP:no_wake）；1.3.14 为 WS-672
+#define FW_VERSION "1.4.1"  // WS-815: v1.4.0 发布物仍是 v1.3.8，从 main 重新构建发布（含 c3_dio）；1.3.15 为 WS-707
 
 #define FW_MODEL   "Lite"
 
