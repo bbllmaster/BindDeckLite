@@ -1126,6 +1126,7 @@
   "ui.stopped": "已停止",
   "ui.stopping": "正在停止…",
   "ui.strip_connection": "连接",
+  "ui.strip_flash": "闪存",
   "ui.strip_heap": "可用空间",
   "ui.strip_uptime": "运行时长",
   "ui.strip_wifi": "WiFi",

@@ -1126,6 +1126,7 @@
   "ui.stopped": "Stopped",
   "ui.stopping": "Stopping…",
   "ui.strip_connection": "Link",
+  "ui.strip_flash": "Flash",
   "ui.strip_heap": "Free heap",
   "ui.strip_uptime": "Uptime",
   "ui.strip_wifi": "WiFi",
