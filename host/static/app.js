@@ -2378,7 +2378,7 @@ function wifiStripText(info, connected) {
   return text;
 }
 
-/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / WiFi（有应答才出现），
+/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / 闪存 / WiFi（有应答才出现），
  *  固定事实源。完整字段（复位原因 / NVS / 地址 / 采样时间 / 告警）在下方「详细信息」里。 */
 function renderStatusStrip() {
   const conn = $("#stripConn");
@@ -2392,8 +2392,19 @@ function renderStatusStrip() {
   conn.textContent = !devId || state.preview ? t("ui.not_selected") : connected ? t("ui.connected") : t("ui.disconnected");
   conn.className = connected ? "" : "bad";
   // 固件版本是设备身份的一部分：预览/未选设备时也照配置显示，读不到就是 —。
-  const version = state.cfg && state.cfg.fw && state.cfg.fw.version;
+  const fwCfg = state.cfg && state.cfg.fw;
+  const version = fwCfg && fwCfg.version;
   if (fw) fw.textContent = version || "—";
+  // 闪存容量同样来自固件上报的配置：0 / 非数字（旧固件）时整格隐藏，
+  // 不显示「0 MB」；断连时 state.cfg 仍保留上次值。
+  const flashKb = fwCfg && fwCfg.flash;
+  const flashText = typeof flashKb === "number" && isFinite(flashKb) && flashKb > 0
+    ? Math.round(flashKb / 1024) + " MB"
+    : null;
+  const flashCell = $("#stripFlash");
+  const flashVal = $("#stripFlashValue");
+  if (flashCell) flashCell.hidden = flashText === null;
+  if (flashVal) flashVal.textContent = flashText === null ? "—" : flashText;
   // WiFi 只认真实应答：没有记录（旧固件 / 还没采到 / 超时）就整项隐藏，
   // 不能先渲染成「未连接」。断链时保留上次的值并追加「离线」。
   const info = devId && !state.preview ? sysinfoFor(devId) : null;
@@ -2406,7 +2417,10 @@ function renderStatusStrip() {
     wifiVal.className = info && info.wifi && info.wifi.connected ? "" : "muted";
   }
   const strip = $("#devStatusStrip");
-  if (strip) strip.classList.toggle("wifi-hidden", wifiText === null);
+  if (strip) {
+    strip.classList.toggle("flash-hidden", flashText === null);
+    strip.classList.toggle("wifi-hidden", wifiText === null);
+  }
   if (otaBusy()) {
     uptime.textContent = t("ui.ota_running_badge");
     heap.textContent = "—";

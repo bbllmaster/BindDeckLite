@@ -110,7 +110,7 @@ export function loadApp(opts = {}) {
     "#devName", "#devSub", "#deviceList", "#noticeCenter",
     // WS-793: 设备页状态条（WiFi 项三态由 renderStatusStrip 写在它们身上）。
     "#devStatusStrip", "#stripConn", "#stripUptime", "#stripHeap",
-    "#stripFw", "#stripWifi", "#stripWifiValue",
+    "#stripFw", "#stripFlash", "#stripFlashValue", "#stripWifi", "#stripWifiValue",
   ].forEach(reg);
 
   const sections = [

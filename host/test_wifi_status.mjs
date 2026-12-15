@@ -13,13 +13,13 @@ import { loadApp } from "./app_harness.mjs";
 const DEV = "aa:bb";
 
 /** 装上设备页状态条需要的 state，再跑生产 renderStatusStrip。 */
-function render({ wifi, connected = true, info = undefined, infoPresent = true } = {}) {
+function render({ wifi, connected = true, info = undefined, infoPresent = true, flash } = {}) {
   const ctx = loadApp();
   const { host, el } = ctx;
   host.state.preview = false;
   host.state.selected = DEV;
   host.state.devices = [{ dev_id: DEV, connected, name: "Deck", address: "aa:bb" }];
-  host.state.cfg = { fw: { version: "1.3.30" } };
+  host.state.cfg = { fw: { version: "1.3.30", ...(flash !== undefined ? { flash } : {}) } };
 
   const record = info !== undefined
     ? info
@@ -140,4 +140,49 @@ test("连上了但 SSID 与 IP 都不可用：按未知处理，不硬造文案"
 
   assert.equal(host.wifiStripText({ wifi: { connected: true, ssid: "", ip: "0.0.0.0" } }, true), null);
   assert.equal(el("#stripWifi").hidden, true);
+});
+
+// WS-820：闪存容量格（读 state.cfg.fw.flash，KB）。
+test("闪存 16384 KB：显示 16 MB，且与 WiFi 各自独立显示", () => {
+  const { el } = render({
+    flash: 16384,
+    wifi: { connected: true, ssid: "home", ip: "192.168.1.42", at: 1 },
+  });
+
+  assert.equal(el("#stripFlash").hidden, false);
+  assert.equal(el("#stripFlashValue").textContent, "16 MB");
+  assert.equal(el("#devStatusStrip").classList.contains("flash-hidden"), false);
+  assert.equal(el("#stripWifi").hidden, false);
+});
+
+test("闪存 4096 KB：显示 4 MB", () => {
+  const { el } = render({ flash: 4096 });
+
+  assert.equal(el("#stripFlash").hidden, false);
+  assert.equal(el("#stripFlashValue").textContent, "4 MB");
+});
+
+test("闪存为 0 / 缺失 / 非数字：整格隐藏，不显示 0 MB", () => {
+  for (const flash of [0, undefined, null, "abc"]) {
+    const { el } = render({ flash });
+
+    assert.equal(el("#stripFlash").hidden, true, `flash=${String(flash)} 应隐藏`);
+    assert.equal(el("#stripFlashValue").textContent, "—");
+    assert.equal(el("#devStatusStrip").classList.contains("flash-hidden"), true);
+    assert.ok(!el("#stripFlashValue").textContent.includes("0 MB"));
+  }
+});
+
+test("非标准容量按 Math.round(kb/1024) 输出，不硬编码白名单", () => {
+  const { el } = render({ flash: 32768 });
+
+  assert.equal(el("#stripFlash").hidden, false);
+  assert.equal(el("#stripFlashValue").textContent, "32 MB");
+});
+
+test("BLE 断开：闪存格保留上次值，不清空", () => {
+  const { el } = render({ connected: false, flash: 16384 });
+
+  assert.equal(el("#stripFlash").hidden, false);
+  assert.equal(el("#stripFlashValue").textContent, "16 MB");
 });
