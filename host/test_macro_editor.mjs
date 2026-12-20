@@ -369,3 +369,41 @@ test("MACRO_REPEAT_MAX / MACRO_LOOP_MIN_WAIT_MS 与 app.py 一致", () => {
   assert.equal(M.MACRO_REPEAT_MAX, num("MACRO_REPEAT_MAX"));
   assert.equal(M.MACRO_LOOP_MIN_WAIT_MS, num("MACRO_LOOP_MIN_WAIT_MS"));
 });
+
+/* ---------------- WS-827：等待窗口 appwait ---------------- */
+
+test("类型下拉与快捷插入都有「等待窗口」appwait", () => {
+  const types = M.macroStepOptions().map(([id]) => id);
+  assert.ok(types.includes("appwait"), types.join(","));
+  const quick = M.macroQuickInserts().map(([id]) => id);
+  assert.ok(quick.includes("appwait"), quick.join(","));
+});
+
+test("appwait 文本视图往返保留标题、冒号路径与秒数", () => {
+  for (const text of ["appwait:登录:5", "appwait:C:\\Users", "appwait:MyApp"]) {
+    const steps = M.parseMacro(text);
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0].type, "appwait", text);
+    assert.equal(M.formatMacro(steps), text);
+  }
+  assert.equal(M.parseMacro("appwait:登录:5")[0].value, "登录:5");
+});
+
+test("appwait 行渲染占位提示「窗口标题（可选 :秒）」", () => {
+  const { rows } = mount([{ type: "appwait", value: "" }]);
+  assert.match(rows[0], /placeholder="窗口标题（可选 :秒）"/, rows[0]);
+});
+
+test("appwait 空标题在编辑期就是 error（文本视图 + 步骤视图）", () => {
+  for (const line of ["appwait:", "appwait:   ", "appwait::5"]) {
+    const issues = M.lintMacroText(line);
+    assert.ok(
+      issues.some((i) => i.level === "error" && i.message.includes("缺少窗口标题")),
+      `${line}: ${JSON.stringify(issues)}`);
+  }
+  assert.equal(M.lintMacroText("appwait:登录:5").length, 0);
+  assert.equal(M.lintMacroText("appwait:C:\\Users").length, 0);
+
+  const { lint } = mount([{ type: "appwait", value: "" }]);
+  assert.ok(lint.includes("缺少窗口标题"), lint);
+});
