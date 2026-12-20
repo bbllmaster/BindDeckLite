@@ -733,6 +733,7 @@
   "ui.config_import_failed": "导入完整配置失败：",
   "ui.config_import_pending": "完整配置导入（待应用）",
   "ui.config_import_pin_warn": "引脚 {index} = {pin} 可能不适用于当前芯片 {chip}，应用前请检查",
+  "ui.config_import_pin_warn_empty": "引脚 {index} 为空，应用时会被拒绝",
   "ui.config_import_pin_warn_range": "引脚 {index} = {pin} 超出 0–39，应用时会被拒绝",
   "ui.config_import_read_failed": "无法读取文件：",
   "ui.bond_card": "主机绑定",

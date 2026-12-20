@@ -151,7 +151,12 @@
     const pins = [];
     for (let i = 0; i < PIN_COUNT; i++) {
       const v = rawPins[i];
-      pins.push(v === null || v === undefined || v === "" ? null : Number(v));
+      if (v === null || v === undefined || v === "") {
+        pins.push(null);
+      } else {
+        const n = Number(v);
+        pins.push(isInt(n) ? n : null);
+      }
     }
 
     const sleepIn = isPlainObject(c.sleep) ? c.sleep : {};
@@ -295,11 +300,10 @@
       }
       ["CW", "CCW"].forEach((dir) => {
         if (!has(actions.encoder, dir)) return;
-        const where = t("error.actions_encoder_dir", { dir });
         const raw = actions.encoder[dir];
-        encoder[dir] = validateActionShape(
-          isPlainObject(raw) ? raw : { type: "none", value: "", macro: [] },
-          where, "bad_action");
+        if (raw === undefined || raw === null) return;
+        const where = t("error.actions_encoder_dir", { dir });
+        encoder[dir] = validateActionShape(raw, where, "bad_action");
       });
     }
     return { inputs, encoder };
@@ -334,6 +338,11 @@
     const fam = chipFamily(currentChip) || chipFamily(fileChip);
     const chipLabel = currentChip || fileChip || fam;
     pins.forEach((pin, i) => {
+      if (pin === null) {
+        warnings.push(t("ui.config_import_pin_warn_empty",
+          { index: i + 1 }));
+        return;
+      }
       if (pin < 0 || pin > 39) {
         warnings.push(t("ui.config_import_pin_warn_range",
           { index: i + 1, pin }));
@@ -398,6 +407,7 @@
       fail("error.config_import_bad_pins_len", {}, "bad_pins");
     }
     const pins = data.pins.map((v, i) => {
+      if (v === null) return null;
       if (!isInt(v)) {
         fail("error.config_import_bad_pins_item",
           { index: i }, "bad_pins_item");

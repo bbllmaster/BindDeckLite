@@ -733,6 +733,7 @@
   "ui.config_import_failed": "Full configuration import failed: ",
   "ui.config_import_pending": "Full configuration import (not applied)",
   "ui.config_import_pin_warn": "Pin {index} = {pin} may not be usable on the current chip {chip}; check before applying",
+  "ui.config_import_pin_warn_empty": "Pin {index} is empty and will be rejected when applied",
   "ui.config_import_pin_warn_range": "Pin {index} = {pin} is outside 0–39 and will be rejected when applied",
   "ui.config_import_read_failed": "Could not read file: ",
   "ui.bond_card": "Host binding",

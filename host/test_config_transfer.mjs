@@ -271,6 +271,64 @@ test("actions 畸形也整份拒绝，报错文案不回显 text:/paste: 正文"
   });
 });
 
+test("空引脚导出→导入往返成功且带警告，不静默改成默认值", async () => {
+  const cfg = modernCfg();
+  cfg.pins = [0, 1, 2, 3, 4, 5, 6, 7, null];
+  const payload = CT.buildConfigExport(cfg, {
+    actions: sampleActions(), exportedAt: "2026-12-21T10:00:00.000Z",
+  });
+  assert.equal(payload.pins[8], null);
+  const v = CT.validateConfigImport(payload, { targetChip: "C3" });
+  assert.deepEqual(v.pins, [0, 1, 2, 3, 4, 5, 6, 7, null]);
+  assert.ok(v.warnings.some((w) => w.includes("引脚 9") && w.includes("为空")
+    && w.includes("应用时会被拒绝")), "空引脚应给应用时被拒绝的警告");
+
+  // 非整数 / 非有限值在导出时统一写成 null，避免 NaN 经 JSON.stringify 变 null。
+  const bad = modernCfg();
+  bad.pins = [NaN, "abc", 1.5, Infinity, undefined, "", -1, 40, 8];
+  const p2 = CT.buildConfigExport(bad, {
+    actions: sampleActions(), exportedAt: "2026-12-21T10:00:00.000Z",
+  });
+  assert.deepEqual(p2.pins, [null, null, null, null, null, null, -1, 40, 8]);
+  const v2 = CT.validateConfigImport(p2, { targetChip: "C3" });
+  assert.equal(v2.pins[0], null);
+
+  // 真实入口：清空引脚后导出的文件可以再次导入草稿，且不自动下发。
+  const ctx = loadApp();
+  patchCreateElement(ctx.document);
+  ctx.host.state.devices = [{ dev_id: "d1", name: "Desk-1", connected: true }];
+  ctx.host.state.selected = "d1";
+  ctx.host.state.selectedConnected = true;
+  ctx.host.state.preview = false;
+  ctx.host.state.cfg = modernCfg();
+  ctx.host.updatePendingUi();
+  const text = JSON.stringify(payload);
+  assert.equal(await ctx.host.importConfigFromText(text), true);
+  assert.equal(ctx.host.state.cfg.pins[8], null);
+  assert.equal(ctx.host.state.dirty, true);
+  assert.equal(ctx.host.cfgStatusView().state, "pending");
+});
+
+test("actions.encoder 非对象拒绝，不被静默改成 none", () => {
+  for (const dir of ["CW", "CCW"]) {
+    for (const bad of ["oops", [], 3, true]) {
+      const data = validExport();
+      data.actions.encoder[dir] = bad;
+      const snapshot = clone(data);
+      assert.throws(() => CT.validateConfigImport(data),
+        /actions 格式不正确.*动作格式不对/,
+        `encoder.${dir}=${JSON.stringify(bad)} 应拒绝`);
+      assert.deepEqual(data, snapshot, "校验不得修改输入");
+    }
+  }
+  const data = validExport();
+  data.actions.encoder.CW = null;
+  delete data.actions.encoder.CCW;
+  const v = CT.validateConfigImport(data);
+  assert.equal(v.actions.encoder.CW, undefined);
+  assert.equal(v.actions.encoder.CCW, undefined);
+});
+
 test("跨芯片引脚越界可导入但标警告，不静默改值", () => {
   const cfg = modernCfg();
   cfg.chip = "C3";
@@ -481,6 +539,7 @@ test("新文案在中英两套 locale 里都存在且占位符一致", async () 
     "ui.config_export_offline",
     "ui.config_import_chip_mismatch",
     "ui.config_import_pin_warn",
+    "ui.config_import_pin_warn_empty",
     "ui.config_import_pin_warn_range",
     "ui.config_import_pending",
     "ui.config_import_done",
