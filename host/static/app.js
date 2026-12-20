@@ -282,6 +282,11 @@ function collectPending() {
   if (!sameJson(gestureEnabled(cfg), gestureEnabled(base))) {
     out.push({ field: "gesture", label: t("ui.layout_gesture_label"), tab: "device" });
   }
+  // WS-831：导入的完整配置即使数值碰巧与上次下发快照相同，也是「尚未
+  // 下发」的草稿；直到下一次应用/读取成功前顶栏都必须显示待下发。
+  if (b.importedPending) {
+    out.push({ field: "import", label: t("ui.config_import_pending"), tab: "device" });
+  }
   return out;
 }
 
@@ -487,6 +492,7 @@ function applyReconcileReadback(devId, before, r) {
   b.cfg = after;
   b.applied = snapshotCfg(after);
   b.lastResult = null;
+  b.importedPending = false;
   // 重算待下发：对账后本机就是设备现状，之前的提示一并清掉。
   setDirty(false);
 
@@ -3637,6 +3643,7 @@ function recordApply(items, allOk) {
   if (allOk) {
     b.applied = snapshotCfg(state.cfg);
     b.lastResult = null;
+    b.importedPending = false;
     // WS-561：全部生效后本机就是设备现状，重连提示（琥珀点 + 设备页文案）清除。
     if (state.selected) delete state.reconnectDirty[state.selected];
     renderReadStatus();
@@ -3847,6 +3854,7 @@ function applyReadback(r) {
     b.cfg = state.cfg;
     b.applied = snapshotCfg(state.cfg);
     b.lastResult = null;
+    b.importedPending = false;
     // WS-561：手动读取成功 = 本机已按设备真值覆盖，重连提示可以清掉。
     delete state.reconnectDirty[state.selected];
   }
@@ -4757,16 +4765,23 @@ const BACKUP_TYPE_KEYS = {
   command: "ui.act_command", macro: "ui.act_macro", media: "ui.act_media",
 };
 
-/** 未选设备时禁用两个入口并给出 title；切语言 / 轮询时反复调用保持同步。 */
+/** 未选设备时禁用备份入口并给出 title；完整配置导出还要求设备已连接。 */
 function updateBackupButtons() {
   const need = !state.selected;
   const tip = need ? t("ui.backup_need_device") : "";
-  ["btnBackupExport", "btnBackupImport"].forEach((id) => {
+  ["btnBackupExport", "btnBackupImport", "btnConfigImport"].forEach((id) => {
     const el = $("#" + id);
     if (!el) return;
     el.disabled = need;
     el.title = tip;
   });
+  const exp = $("#btnConfigExport");
+  if (exp) {
+    const offline = !need && !state.selectedConnected;
+    exp.disabled = need || offline;
+    exp.title = need ? tip
+      : (offline ? t("ui.config_export_offline") : "");
+  }
 }
 
 function backupPane(name) {
@@ -4917,11 +4932,156 @@ async function exportActions() {
   }
 }
 
+/* ---------------- 完整配置导出 / 导入（WS-831） ----------------
+ *
+ * 导出：先向后端请求 WS-619 的动作备份 payload（dry_run，不弹框不写盘），
+ * 再用 static/config_transfer.js 拼成 8 段 + actions + 元信息，交给后端
+ * /api/config/export 保存。导入：前端校验 → chip 确认 → 写 state.cfg 草稿
+ * 并标脏；不调用 apply、不发 CFG:。text:/paste: 正文不进出错与确认文案。
+ */
+
+function configTransferChip() {
+  const cfg = state.cfg || {};
+  return (cfg.fw && cfg.fw.chip) || cfg.chip || "";
+}
+
+function configKeyLabel(code) {
+  const hit = (state.keycodes || []).find((k) => String(k.code) === String(code));
+  return hit ? hit.label : "";
+}
+
+async function exportFullConfig() {
+  if (!state.selected || !state.selectedConnected) {
+    updateBackupButtons();
+    return;
+  }
+  const devId = state.selected;
+  const cfg = state.cfg;
+  if (!cfg) return;
+  try {
+    const r = await api(`/api/actions/export/${encodeURIComponent(devId)}`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: true, cfg }),
+    });
+    if (!r.ok || !r.payload) {
+      throw new Error(r.error || t("ui.config_export_failed"));
+    }
+    const now = new Date();
+    const payload = window.ConfigTransfer.buildConfigExport(cfg, {
+      actions: r.payload,
+      exportedAt: window.ConfigTransfer.exportedAtIso(now),
+      fw: cfg.fw,
+    });
+    const saved = await api(`/api/config/export/${encodeURIComponent(devId)}`, {
+      method: "POST",
+      body: JSON.stringify({
+        payload,
+        suggested_name: window.ConfigTransfer.suggestFileName(cfg.name || devId, now),
+      }),
+    });
+    if (saved.cancelled) return;
+    if (!saved.ok) throw new Error(saved.error || t("ui.config_export_failed"));
+    toast(payload.source === "host_draft"
+      ? t("ui.config_export_draft_source")
+      : t("ui.config_export_done"), "ok");
+  } catch (e) {
+    toast(t("ui.config_export_failed") + (e.message || e), "bad");
+  }
+}
+
+function openConfigImport() {
+  if (!state.selected) return;
+  const file = $("#configImportFile");
+  if (!file) return;
+  file.value = "";
+  file.click();
+}
+
+function applyImportedConfig(valid) {
+  if (!state.selected || !state.cfg) return;
+  const devId = state.selected;
+  const b = bucketFor(devId);
+  const before = snapshotCfg(state.cfg);
+  state.cfg = window.ConfigTransfer.applyConfigImport(state.cfg, valid, {
+    keyLabel: configKeyLabel,
+  });
+  b.cfg = state.cfg;
+  if (!b.applied) b.applied = before;
+  b.importedPending = true;
+  clearActionCwdDrafts(devId);
+  if (state.editingKey !== null && typeof closeKeyDrawer === "function") {
+    closeKeyDrawer(false);
+  }
+  renderKeys();
+  renderEncoder();
+  renderPins();
+  renderDeviceMeta();
+  if (typeof refreshOtaRisk === "function") refreshOtaRisk();
+  markDirty();
+  updateBackupButtons();
+}
+
+async function importConfigFromText(text, byteSize) {
+  if (!state.selected || !state.cfg) return false;
+  const devId = state.selected;
+  const currentChip = configTransferChip();
+  let valid;
+  try {
+    valid = window.ConfigTransfer.parseConfigImportText(text, byteSize, {
+      targetChip: currentChip,
+    });
+  } catch (e) {
+    toast(e && e.message ? e.message : t("ui.config_import_failed"), "bad");
+    return false;
+  }
+  if (window.ConfigTransfer.chipMismatch(valid.fw.chip, currentChip)) {
+    const msg = window.ConfigTransfer.chipConfirmMessage(valid.fw.chip, currentChip);
+    if (!window.confirm(msg)) return false;
+  }
+  if (state.selected !== devId || !state.cfg) return false;
+  applyImportedConfig(valid);
+  const warnings = Array.isArray(valid.warnings) ? valid.warnings : [];
+  if (warnings.length) {
+    toast(t("ui.config_import_done") + t("ui.list_separator") +
+      warnings.join(t("ui.list_separator")), "ok");
+  } else {
+    toast(t("ui.config_import_done"), "ok");
+  }
+  return true;
+}
+
+async function onConfigFileChosen(file) {
+  if (!file || !state.selected) return;
+  if (file.size > window.ConfigTransfer.MAX_BYTES) {
+    toast(t("error.config_import_too_large"), "bad");
+    return;
+  }
+  let text;
+  try {
+    text = await file.text();
+  } catch (e) {
+    toast(t("ui.config_import_read_failed") + (e.message || e), "bad");
+    return;
+  }
+  await importConfigFromText(text, file.size);
+}
+
 function bindBackup() {
   const exportBtn = $("#btnBackupExport");
   if (exportBtn) exportBtn.onclick = exportActions;
   const importBtn = $("#btnBackupImport");
   if (importBtn) importBtn.onclick = openBackupImport;
+  const cfgExportBtn = $("#btnConfigExport");
+  if (cfgExportBtn) cfgExportBtn.onclick = exportFullConfig;
+  const cfgImportBtn = $("#btnConfigImport");
+  if (cfgImportBtn) cfgImportBtn.onclick = openConfigImport;
+  const cfgFile = $("#configImportFile");
+  if (cfgFile) {
+    cfgFile.onchange = () => {
+      const f = cfgFile.files && cfgFile.files[0];
+      if (f) onConfigFileChosen(f);
+    };
+  }
   const file = $("#backupImportFile");
   const pick = $("#btnBackupImportPick");
   if (pick && file) pick.onclick = () => file.click();

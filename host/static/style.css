@@ -1899,6 +1899,20 @@ body.modal-open .main { overflow: hidden; }
   line-height: 1.6; color: var(--text);
 }
 .backup-modal .btn-row { margin-top: var(--sp-4); }
+/* WS-831：备份与迁移一行四个按钮。窄屏也不换行：四等分、文字超长省略，
+   保证在 ≤760 px 时同排可点、不重叠、不撑破卡片。 */
+.backup-actions-row { flex-wrap: nowrap; min-width: 0; }
+.backup-actions-row .btn {
+  flex: 1 1 0; min-width: 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+@media (max-width: 760px) {
+  .backup-actions-row { gap: var(--sp-1); }
+  .backup-actions-row .btn {
+    padding: var(--sp-1) var(--sp-2);
+    font-size: var(--fs-cap);
+  }
+}
 
 /* ---------- apply results ---------- */
 /* 配置结果浮层：固定定位，脱离文档流，因此不会撑高 .topbar 或推动页面内容。
