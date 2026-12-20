@@ -760,6 +760,7 @@ function formatMacroStep(s) {
   if (s.type === "url") return "url:" + (s.value || "");
   if (s.type === "browser") return "browser:" + (s.value || "");
   if (s.type === "app") return "app:" + (s.value || "");
+  if (s.type === "appwait") return "appwait:" + (s.value || "");
   return "key:" + (s.value || "");
 }
 
@@ -794,6 +795,7 @@ function parseMacro(text) {
       if (kind === "browser") return { type: "browser", value: value.toLowerCase() };
       if (kind === "key") return { type: "key", value: value.replace(/^(?:key:)+/i, "") };
       if (kind === "app") return { type: "app", value };
+      if (kind === "appwait") return { type: "appwait", value };
       return { type: "key", value: line };
     });
 }
@@ -841,6 +843,8 @@ function serializeMacroSteps(steps) {
 
 const MACRO_KNOWN_KINDS = new Set([
   "key", "text", "paste", "delay", "wait", "url", "browser", "app",
+  // WS-827：等待前台窗口标题包含指定文字。
+  "appwait",
   // WS-799：重复 / 循环（作用于紧随其后的一步）。
   "repeat", "loop",
 ]);
@@ -856,6 +860,15 @@ function macroRepeatCount(value) {
   if (!/^\d+$/.test(raw)) return null;
   const n = parseInt(raw, 10);
   return n >= 1 && n <= MACRO_REPEAT_MAX ? n : null;
+}
+
+/** appwait 的标题部分：末段是正整数时才把它当秒数，否则整段都算标题。 */
+function macroAppwaitTitle(value) {
+  const raw = String(value === undefined ? "" : value).trim();
+  if (!raw) return "";
+  const m = /^(.*):(\d+)$/.exec(raw);
+  if (m && parseInt(m[2], 10) > 0) return m[1].trim();
+  return raw;
 }
 
 function lintMacroLine(line) {
@@ -888,6 +901,10 @@ function lintMacroLine(line) {
   }
   if (kind === "app") {
     return value ? null : { level: "error", message: t("keys.err_app_missing") };
+  }
+  if (kind === "appwait") {
+    return macroAppwaitTitle(value)
+      ? null : { level: "error", message: t("keys.err_appwait_missing") };
   }
   if (kind === "url") {
     if (!value) return { level: "error", message: t("keys.err_url_missing") };
@@ -978,6 +995,10 @@ function lintMacroStep(step) {
   }
   if (type === "key") return value ? null : { level: "error", message: t("keys.err_key_absent") };
   if (type === "app") return value ? null : { level: "error", message: t("keys.err_app_absent") };
+  if (type === "appwait") {
+    return macroAppwaitTitle(value)
+      ? null : { level: "error", message: t("keys.err_appwait_absent") };
+  }
   if (type === "url") {
     if (!value) return { level: "error", message: t("keys.err_url_absent") };
     return /^[a-z][a-z0-9+.-]*:\/\//i.test(value)
@@ -1013,6 +1034,7 @@ const macroStepOptions = () => [
   ["url", t("keys.step_url")],
   ["browser", t("keys.step_browser")],
   ["app", t("keys.step_app")],
+  ["appwait", t("keys.step_appwait")],
   ["repeat", t("keys.step_repeat")],
   ["loop", t("keys.step_loop")],
 ];
@@ -1025,6 +1047,8 @@ const MACRO_STEP_DEFAULTS = {
   url: () => ({ type: "url", value: "https://" }),
   browser: () => ({ type: "browser", value: "default" }),
   app: () => ({ type: "app", value: "" }),
+  // WS-827：等待窗口默认无标题，由用户填写。
+  appwait: () => ({ type: "appwait", value: "" }),
   // WS-799：新插入的重复默认 1 次（与文本视图 repeat:1 一致），循环无值。
   repeat: () => ({ type: "repeat", value: "1" }),
   loop: () => ({ type: "loop", value: "" }),
@@ -1040,6 +1064,7 @@ const macroQuickInserts = () => [
   ["url", t("keys.kind_url")],
   ["browser", t("keys.kind_browser")],
   ["app", t("keys.kind_app")],
+  ["appwait", t("keys.kind_appwait")],
   ["repeat", t("keys.kind_repeat")],
   ["loop", t("keys.kind_loop")],
 ];
@@ -1651,5 +1676,6 @@ function macroValuePlaceholder(type) {
   if (type === "url") return "https://example.com";
   if (type === "browser") return "chrome / firefox / edge / default";
   if (type === "app") return "C:\\path\\app.exe --flag";
+  if (type === "appwait") return t("keys.appwait_placeholder");
   return "";
 }

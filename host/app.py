@@ -1666,6 +1666,8 @@ ACTIONS_INPUT_LIMIT = INPUT_COUNT_12KEY      # a backup never carries > 12 input
 KNOWN_ACTION_TYPES = {"none", "launch", "url", "command", "macro", "media"}
 KNOWN_MACRO_STEP_TYPES = {
     "key", "text", "paste", "delay", "wait", "url", "browser", "app",
+    # WS-827: wait until the foreground window title contains a substring.
+    "appwait",
     # WS-799: flow steps — they act on the step that follows them.
     "repeat", "loop",
 }
@@ -1684,6 +1686,15 @@ MACRO_LOOP_MAX_STEPS = 1000      # a ``loop`` stops after this many iterations
 MACRO_LOOP_MAX_SECONDS = 30      # ... or after this much wall-clock time
 MACRO_LOOP_MIN_WAIT_MS = 50      # a loop body must pace itself at least this much
 MACRO_TOTAL_SEND_BUDGET = 5000   # worst-case sends of one whole macro
+
+# --- WS-827: appwait:<title>[:seconds] -------------------------------------
+# Polls the foreground window title (Windows only) and continues once it
+# contains the given needle.  The bounds live here so the importer, the runner
+# and the tests share one definition; an explicit :seconds is clamped, never
+# rejected, so a typo such as appwait:x:99999 cannot hang the macro.
+MACRO_APPWAIT_DEFAULT_SECONDS = 10
+MACRO_APPWAIT_MAX_SECONDS = 300
+MACRO_APPWAIT_POLL_MS = 150
 
 # Keys a macro could leave held if it dies mid-send.  ``keyboard.send``
 # releases what it pressed, but an exception between press and release (or a
@@ -1720,6 +1731,28 @@ def _macro_delay_ms(step):
 
 def _macro_step_type(step) -> str:
     return str((step or {}).get("type") or "") if isinstance(step, dict) else ""
+
+
+def _macro_appwait_value(step):
+    """Parse an ``appwait`` step into ``(title, timeout_seconds)``.
+
+    Syntax ``appwait:<title>[:seconds]``: only a trailing positive integer
+    counts as the timeout, so a title containing colons (``C:\\Users``) is
+    kept whole.  The title is trimmed; an empty title is returned as ``""``
+    so the importer can reject the file and the runner can skip the step.
+    Seconds are clamped to ``MACRO_APPWAIT_MAX_SECONDS``.
+    """
+    raw = str((step or {}).get("value", "") or "").strip()
+    if not raw:
+        return "", MACRO_APPWAIT_DEFAULT_SECONDS
+    title = raw
+    seconds = MACRO_APPWAIT_DEFAULT_SECONDS
+    head, sep, tail = raw.rpartition(":")
+    tail = tail.strip()
+    if sep and tail.isdigit() and int(tail) > 0:
+        title = head.strip()
+        seconds = min(int(tail), MACRO_APPWAIT_MAX_SECONDS)
+    return title, seconds
 
 
 def _macro_loop_body(macro, index):
@@ -1825,6 +1858,12 @@ def _validate_macro_flow(macro, where) -> None:
             worst_case += MACRO_LOOP_MAX_STEPS
             index += 1
             continue
+        if stype == "appwait":
+            appwait_title, _appwait_seconds = _macro_appwait_value(macro[index])
+            if not appwait_title:
+                raise ActionsImportError(t(
+                    "error.actions_import_appwait_empty",
+                    where=where, step=step_no))
         worst_case += 1
         index += 1
     if has_flow and worst_case > MACRO_TOTAL_SEND_BUDGET:
@@ -4878,6 +4917,22 @@ def _win_foreground_hwnd() -> int:
     return int(api[0].GetForegroundWindow() or 0)
 
 
+def _win_window_title(hwnd: int) -> str:
+    """Return the title of window ``hwnd`` on Windows ("" when unavailable)."""
+    api = _win32_api()
+    if api is None or not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(512)
+    if not api[0].GetWindowTextW(hwnd, buf, 512):
+        return ""
+    return buf.value
+
+
+def _win_foreground_title() -> str:
+    """Title of the current foreground window (Windows; "" elsewhere)."""
+    return _win_window_title(_win_foreground_hwnd())
+
+
 def _win_find_app_window(pid: int) -> int:
     """Return the topmost visible window owned by ``pid`` (Windows).
 
@@ -5791,6 +5846,57 @@ def run_action(action: dict, dev_id: str = "", cancel=None,
                                       t("log.macro_app_focus_timeout",
                                         seconds=MACRO_APP_FOCUS_TIMEOUT),
                                       dev_id, "warn")
+                elif st == "appwait":
+                    # WS-827: wait for a foreground window whose title contains
+                    # the given text (case-insensitive substring).  Matches
+                    # foreground only by design; a background window is not a
+                    # hit.  Off Windows there is no window API, so log a note
+                    # and keep the macro running instead of failing it.
+                    wait_title, wait_seconds = _macro_appwait_value(step)
+                    if not wait_title:
+                        add_event("error", t("log.macro_appwait_empty"),
+                                  dev_id, "error")
+                        return None
+                    if not sys.platform.startswith("win"):
+                        add_event("action", t("log.macro_appwait_unsupported"),
+                                  dev_id, "note")
+                        return None
+                    needle = wait_title.lower()
+                    remaining = float(wait_seconds)
+                    poll_s = MACRO_APPWAIT_POLL_MS / 1000.0
+                    while remaining > 0:
+                        if cancel is not None and cancel.is_set():
+                            return _macro_cancelled(
+                                action, step_no, total_steps, "appwait")
+                        fg_title = _win_foreground_title()
+                        if fg_title and fg_title.lower().find(needle) >= 0:
+                            add_event("action",
+                                      t("log.macro_appwait_found",
+                                        title=wait_title),
+                                      dev_id, "ok")
+                            return None
+                        # Sleep one poll interval in <=50 ms slices (same
+                        # cancel granularity as wait:) so a stop request is
+                        # noticed almost immediately instead of after the
+                        # whole interval, and never sleep past the timeout.
+                        poll_left = min(poll_s, remaining)
+                        while poll_left > 0:
+                            if cancel is not None and cancel.is_set():
+                                return _macro_cancelled(
+                                    action, step_no, total_steps, "appwait")
+                            slice_s = min(0.05, poll_left)
+                            time.sleep(slice_s)
+                            poll_left -= slice_s
+                            remaining -= slice_s
+                            if remaining <= 0:
+                                break
+                    if cancel is not None and cancel.is_set():
+                        return _macro_cancelled(
+                            action, step_no, total_steps, "appwait")
+                    add_event("action",
+                              t("log.macro_appwait_timeout",
+                                title=wait_title, seconds=wait_seconds),
+                              dev_id, "warn")
                 elif st == "browser":
                     browser_target, browser_used, browser_err = (
                         resolve_macro_browser(step.get("value", "")))

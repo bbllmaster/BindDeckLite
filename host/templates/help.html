@@ -25,6 +25,7 @@
           <tr><td><code>browser:chrome</code></td><td data-i18n-html="help.macro_9">指定后续 <code>url:</code> 用哪个浏览器打开：<code>chrome</code> / <code>firefox</code> / <code>edge</code> / <code>safari</code> / <code>default</code>（不区分大小写）；浏览器未安装时自动回退默认浏览器</td></tr>
           <tr><td><code>url:https://example.com</code></td><td data-i18n-html="help.macro_10">打开网址：上面有 <code>browser:</code> 用指定浏览器，否则用默认浏览器；打开后会等待浏览器窗口到前台（Windows 最多 3 秒，macOS/Linux 不等待）再执行下一步</td></tr>
           <tr><td><code>app:C:\path\app.exe --arg</code></td><td data-i18n-html="help.macro_11">启动桌面应用程序（可执行文件路径，可带参数；含空格的路径或参数用引号包裹，引号可写在参数任意位置，如 <code>--title="My App"</code>）；支持 PATH 程序名（如 <code>app:notepad</code>）与环境变量写法（如 <code>app:%LOCALAPPDATA%\App\app.exe</code>）；Windows 启动后会等待应用窗口到前台（最多 3 秒）再执行下一步，macOS/Linux 不等待，后续 <code>text:</code> / <code>key:</code> / <code>paste:</code> 直接打进去</td></tr>
+          <tr><td><code>appwait:MyApp:5</code></td><td data-i18n-html="help.macro_appwait">等待前台窗口标题包含指定文字（不区分大小写，只匹配前台窗口）；命中后继续下一步；默认 10 秒，可写 <code>appwait:标题:秒</code>（上限 300 秒）；超时记警告并继续；macOS/Linux 只记提示不等待</td></tr>
           <tr><td data-i18n-html="help.macro_12">无前缀行</td><td data-i18n-html="help.macro_13">按 <code>key:</code> 处理，例如单独一行 <code>enter</code></td></tr>
         </tbody>
       </table>
@@ -71,6 +72,14 @@ text:hello world
 key:enter</pre>
       <p data-i18n-html="help.example_app_1"><code>app:</code> 启动桌面应用后会自动等待窗口获得焦点（Windows 最多 3 秒，macOS/Linux 不等待），再执行后面的 <code>text:</code> / <code>key:</code> / <code>paste:</code>。应用启动较慢时，可用 <code>wait:</code> 手动兜底；可执行文件不存在时，日志会写「app: 未找到可执行文件」并跳过本步，宏继续执行后续步骤。</p>
       <p data-i18n-html="help.example_app_2">参数里的引号可以写在任意位置（<code>app:C:\app.exe --title="My App"</code> 是一个参数 <code>--title=My App</code>），单引号也可以（<code>app:'/usr/bin/foo'</code>）。引号没配对时不会启动任何程序，日志会写「app: 命令行引号不配对」并跳过本步。</p>
+
+<h3 data-i18n="help.h_example_appwait">完整示例：启动慢程序，等窗口出现再输入</h3>
+      <pre class="help-code">app:"C:\Program Files\MyApp\myapp.exe"
+appwait:Login:20
+text:hello
+key:enter</pre>
+      <p data-i18n-html="help.example_appwait_1"><code>appwait:</code> 每隔约 150 毫秒检查一次<b>前台</b>窗口，标题包含给定文字（不区分大小写）就继续下一步。写法 <code>appwait:标题[:秒]</code>：默认最多等 10 秒，可写 <code>:秒</code> 指定（上限 300 秒）；超时会记一条警告并继续执行后续步骤，不会中断宏。只匹配前台窗口，后台窗口不算命中；macOS / Linux 不做窗口检测，只记一条提示并继续。</p>
+
     </section>
     <section class="help-section" id="helpSecPassword">
 <h3 data-i18n="help.h_password">密码框输入无效怎么办</h3>
