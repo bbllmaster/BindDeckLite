@@ -320,9 +320,12 @@
               <div class="card-head">
                 <h3 data-i18n="ui.backup_section">备份与迁移</h3>
               </div>
-              <div class="btn-row">
+              <div class="btn-row backup-actions-row">
                 <button class="btn secondary sm" id="btnBackupExport" data-i18n="ui.backup_export">导出动作…</button>
                 <button class="btn secondary sm" id="btnBackupImport" data-i18n="ui.backup_import">导入动作…</button>
+                <button class="btn secondary sm" id="btnConfigExport" data-i18n="ui.config_export">导出完整配置…</button>
+                <button class="btn secondary sm" id="btnConfigImport" data-i18n="ui.config_import">导入完整配置…</button>
+                <input type="file" id="configImportFile" accept="application/json,.json" hidden>
               </div>
             </div>
           </div>
@@ -807,6 +810,7 @@
 <script src="/static/encoder_stats.js"></script>
 <script src="/static/press_stats.js"></script>
 <script src="/static/actions_io_preview.js"></script>
+<script src="/static/config_transfer.js"></script>
 <script src="/static/ota_compat.js"></script>
 <script src="/static/ota_chip.js"></script>
 <script src="/static/keys.js"></script>

@@ -6613,6 +6613,11 @@ def api_config(dev_id):
         for field in ("pins", "keys", "encoder", "sleep", "tz", "name", "layout"):
             if field in data:
                 cfg[field] = data[field]
+        # WS-831: the full-config import stores the portal-gesture switch in
+        # the draft as gesture_enabled; persist it with the other fields so an
+        # imported config survives a reload before "Apply config".
+        if "gesture_enabled" in data:
+            cfg["gesture_enabled"] = bool(data["gesture_enabled"])
         # WS-546: a draft from an older page has keys without ``mods``; pad /
         # fill so the entry shape stays uniform (0 = no modifier).
         ensure_key_items(cfg)
@@ -6628,6 +6633,14 @@ def api_actions_export(dev_id):
     A missing native dialog reuses /api/browse's error text; cancelling the
     dialog produces no toast and no log line.
     """
+    # WS-831: the full-config export assembles the actions member from the
+    # same build_actions_export() serialization, so it asks for the payload
+    # without opening a save dialog or writing anything.
+    body = request.get_json(silent=True) or {}
+    if body.get("dry_run"):
+        draft = body.get("cfg")
+        cfg = draft if isinstance(draft, dict) else device_cfg(dev_id)
+        return jsonify({"ok": True, "payload": build_actions_export(cfg)})
     cfg = device_cfg(dev_id)
     payload = build_actions_export(cfg)
     name = cfg.get("name") or dev_id
@@ -6711,6 +6724,57 @@ def api_actions_import(dev_id):
                     # not a firmware capability verdict.
                     "invalid_media": [i + 1 for i in invalid_media],
                     "dirty": True})
+
+
+@app.route("/api/config/export/<dev_id>", methods=["POST"])
+def api_config_export(dev_id):
+    """Save the full-configuration JSON assembled by the front end (WS-831).
+
+    The payload comes from static/config_transfer.js (8 sections + fw/schema
+    + the actions backup from build_actions_export).  This route only writes
+    the user-chosen file: it never sends CFG:/CMD:, never touches config.json
+    and never logs action bodies.
+    """
+    data = request.get_json(silent=True) or {}
+    payload = data.get("payload")
+    if not _valid_config_export_payload(payload):
+        return jsonify({"ok": False, "cancelled": False,
+                        "error": t("error.config_export_bad_payload")}), 400
+    suggested = os.path.basename(str(data.get("suggested_name") or ""))
+    default_name = "".join(
+        c if (c.isalnum() or c in "-_.") else "_" for c in suggested)
+    if not default_name.lower().endswith(".json"):
+        default_name = f"BindDeckLite-config-{time.strftime('%Y%m%dT%H%M%S')}.json"
+    result = desktop.browse("save", default_name=default_name)
+    if not result.get("ok"):
+        return jsonify({"ok": False, "cancelled": False,
+                        "error": result.get("error", "")}), 503
+    path = result.get("path") or ""
+    if not path:
+        return jsonify({"ok": True, "cancelled": True})
+    try:
+        _atomic_write_json(path, payload)
+    except OSError as exc:
+        return jsonify({"ok": False, "cancelled": False,
+                        "error": t("error.actions_export_write_failed",
+                                   detail=exc)}), 500
+    add_event("desktop", t("log.config_exported", path=path), dev_id, "ok")
+    return jsonify({"ok": True, "cancelled": False, "path": path})
+
+
+def _valid_config_export_payload(payload):
+    """Light shape check for the full-config export before writing a file."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("schema") != 1:
+        return False
+    if not isinstance(payload.get("fw"), dict):
+        return False
+    for field in ("pins", "keys", "enc", "sleep", "layout", "mods",
+                  "encdir", "gesture", "actions"):
+        if field not in payload:
+            return False
+    return isinstance(payload.get("actions"), dict)
 
 
 @app.route("/api/apply/<dev_id>", methods=["POST"])
