@@ -1076,11 +1076,12 @@ struct KeysForm {
   bool   bad[NUM_BUTTONS];             // mark the row red / aria-invalid
   std::vector<String> errors;          // reasons for the banner, one per line
   int    enc;                          // encoder mode to keep selected
+  bool   encInverted;                  // rotation direction to echo (WS-837)
   bool   encOn;                        // layout to keep selected (WS-499)
   bool   sleepEnabled;
   unsigned long sleepMs;
 
-  KeysForm() : enc(0), encOn(true), sleepEnabled(true), sleepMs(300000) {
+  KeysForm() : enc(0), encInverted(false), encOn(true), sleepEnabled(true), sleepMs(300000) {
     for (int i = 0; i < NUM_BUTTONS; i++) bad[i] = false;
   }
 };
@@ -1428,6 +1429,20 @@ static String cfgPage(const KeysForm* form = nullptr) {
     h += "</option>";
   }
   h += F("</select></p>");
+  // WS-837: rotation-direction switch. Checkbox before hidden on purpose:
+  // WebServer::arg() returns the FIRST matching argument, so checked submits
+  // "1" then "0" (-> 1) while unchecked submits only the hidden "0" (-> 0).
+  // Both inputs are disabled in the 12-key layout (no encoder), and /keys
+  // ignores encdir there as well.
+  bool selEncInv = form ? form->encInverted : encInverted;
+  h += F("<p><label><input type='checkbox' name='encdir' value='1'");
+  if (selEncInv) h += " checked";
+  if (!selLayoutEnc) h += " disabled";
+  h += F("> 旋转方向反转");
+  if (!selLayoutEnc) h += F(" <span style='color:#888;font-size:12px'>12 键布局无编码器</span>");
+  h += F("</label><input type='hidden' name='encdir' value='0'");
+  if (!selLayoutEnc) h += " disabled";
+  h += F("></p>");
   bool sleepOn = form ? form->sleepEnabled : sleepEnabled;
   unsigned long sleepMs = form ? form->sleepMs : sleepTimeoutMs;
   h += F("<p><b>自动休眠</b> <label><input type='checkbox' name='sleep' value='1'");
@@ -1603,7 +1618,7 @@ static String cfgPage(const KeysForm* form = nullptr) {
   h += F("<script id='dirty'>(function(){"
          "var FIELDS={wifi:['ssid','pwd'],"
          "keys:['pin0','pin1','pin2','pin3','pin4','pin5','pin6','pin7','pin8',"
-         "'layout','enc','sleep','sleeptime']};"
+         "'layout','enc','encdir','sleep','sleeptime']};"
          "var LABEL={wifi:'WiFi',keys:'按键接线'};"
          "var LOST={wifi:'WiFi 名称 / 密码',keys:'按键接线 / 编码器模式 / 休眠设置'};"
          "var base={},busy={};"
@@ -2034,6 +2049,23 @@ static void setupProvisioning() {
                      ? (cfgServer.arg("layout").toInt() != 0)
                      : encOn;
 
+    // WS-837: echo the direction flag; accept only exact "0"/"1". A bad value
+    // keeps the stored value and only logs, matching CFG:ENCDIR. The 12-key
+    // layout has no encoder, so encdir is ignored there entirely.
+    form.encInverted = encInverted;
+    bool encDirValid = false;
+    if (form.encOn && cfgServer.hasArg("encdir")) {
+      String v = cfgServer.arg("encdir");
+      v.trim();
+      if (v == "0" || v == "1") {
+        form.encInverted = (v == "1");
+        encDirValid = true;
+      } else {
+        log_e("[cfg] portal encdir REJECTED (bad=%s, keeping %d)",
+              v.length() ? v.c_str() : "(empty)", encInverted ? 1 : 0);
+      }
+    }
+
     // Echo back what was submitted (including the encoder/sleep choices) so a
     // rejected save never loses the user's work.
     form.enc = cfgServer.hasArg("enc") ? cfgServer.arg("enc").toInt() : encMode;
@@ -2091,6 +2123,7 @@ static void setupProvisioning() {
       }
       sleepEnabled = form.sleepEnabled;
       sleepTimeoutMs = form.sleepMs;
+      if (encDirValid) encInverted = form.encInverted;
       saveConfig();
       cfgServer.send(200, "text/html; charset=utf-8",
                      "<meta charset='utf-8'><meta http-equiv='refresh' content='1;url=/'>"
