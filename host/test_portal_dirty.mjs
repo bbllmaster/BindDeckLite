@@ -70,6 +70,7 @@ const FIELD_SPECS = {
   pin8: { type: "number", value: "4" },
   layout: { type: "select-one", value: "1" },
   enc: { type: "select-one", value: "0" },
+  encdir: { type: "checkbox", value: "1", checked: false },
   sleep: { type: "checkbox", value: "1", checked: true },
   sleeptime: { type: "number", value: "5" },
 };
@@ -315,7 +316,7 @@ test("12 键布局的第 10–12 键是只读行：没有 input，也不在 dirt
   assert.deepEqual(
     keys,
     ["pin0", "pin1", "pin2", "pin3", "pin4", "pin5", "pin6", "pin7", "pin8",
-      "layout", "enc", "sleep", "sleeptime"],
+      "layout", "enc", "encdir", "sleep", "sleeptime"],
     "keys 组字段清单变了：多/少一个都会改变 dirty 判定",
   );
   assert.ok(!keys.some((k) => /^pin(9|10|11)$/.test(k)), "第 10–12 键没有可编辑字段");
