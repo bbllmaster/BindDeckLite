@@ -25,6 +25,7 @@ import release_version  # noqa: E402
 
 RELEASE_YML = os.path.join(ROOT, ".github", "workflows", "release.yml")
 BUILD_HOST_YML = os.path.join(ROOT, ".github", "workflows", "build-host.yml")
+BUILD_FIRMWARE_YML = os.path.join(ROOT, ".github", "workflows", "build-firmware.yml")
 
 
 def _read(path: str) -> str:
@@ -105,6 +106,15 @@ def test_the_new_tests_run_in_ci():
     text = _read(BUILD_HOST_YML)
     assert "test_app_update.py" in text
     assert "test_fw_update.py" in text
+
+
+def test_the_c3_dio_ci_job_still_builds_the_4mb_bootloader():
+    """WS-844: firmware-c3-dio 作业必须还在，且真的覆盖 idf_4mb + c3_dio 打包。"""
+    text = _read(BUILD_FIRMWARE_YML)
+    assert "firmware-c3-dio:" in text
+    assert "pio run -d bl_idf -e idf_4mb" in text
+    assert "pio run -e esp32c3" in text
+    assert "tools/build_release.py --target c3_dio" in text
 
 
 def test_every_front_end_test_runs_in_ci():
@@ -568,6 +578,39 @@ def test_build_idf_bootloader_still_rejects_a_4mb_header_for_16mb(
     with pytest.raises(SystemExit) as exc:
         build_release.build_idf_bootloader(True, "16MB")
     assert "4MB" in str(exc.value) and "16MB" in str(exc.value)
+
+
+def test_build_idf_bootloader_rejects_an_80mhz_header(tmp_path, monkeypatch):
+    """WS-844: 4MB+80MHz 头（E9 03 02 2F）必须在合并前被拒。
+
+    merge_bin 会把合并包头重写成 --flash_freq，下游 verify_merged() 看不到
+    底层 bootloader 原本的频率，所以只能在读 bootloader 时拦住。
+    """
+    path = tmp_path / "wrong.bin"
+    path.write_bytes(bytes([0xE9, 0x03, 0x02, 0x2F]))
+    monkeypatch.setitem(build_release.IDF_BOOTLOADERS, "4MB",
+                        {"env": "idf_4mb", "path": str(path)})
+
+    with pytest.raises(SystemExit) as exc:
+        build_release.build_idf_bootloader(True, "4MB")
+    message = str(exc.value)
+    assert "80m" in message
+    assert "40m" in message
+
+
+def test_build_idf_bootloader_rejects_a_qio_header(tmp_path, monkeypatch):
+    """WS-844: QIO 头（byte2=0）同样必须被拒，DIO 是唯一允许的模式。"""
+    path = tmp_path / "wrong.bin"
+    # E9 07 00 20: 7 segments, QIO (0), 4MB (2), 40MHz (0).
+    path.write_bytes(bytes([0xE9, 0x07, 0x00, 0x20]))
+    monkeypatch.setitem(build_release.IDF_BOOTLOADERS, "4MB",
+                        {"env": "idf_4mb", "path": str(path)})
+
+    with pytest.raises(SystemExit) as exc:
+        build_release.build_idf_bootloader(True, "4MB")
+    message = str(exc.value)
+    assert "qio" in message.lower()
+    assert "dio" in message.lower()
 
 
 def test_a_failed_merge_removes_the_partial_file(tmp_path, monkeypatch):

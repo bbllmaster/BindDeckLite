@@ -118,9 +118,11 @@ def check(root: Path = ROOT) -> list[str]:
         problems.append("bl_idf: 4 MB environment no longer pins 4 MB "
                         "(sdkconfig.defaults.4mb)")
 
-    # 2) every 4 MB C3 target must be merged at the frequency its Arduino env
-    #    compiles the app at (WS-811). Both checks read the production target
-    #    table, so a drift in either place is caught by a plain `pio run`.
+    # 2) every 4 MB C3 target must be merged at the frequency/mode its Arduino
+    #    env compiles the app at (WS-811 / WS-844). Both checks read the
+    #    production target table, so a drift in either place is caught by a
+    #    plain `pio run`.
+    checked_mode_envs: set[str] = set()
     for target_name, env_name in TARGET_ENVS.items():
         target = build_release.TARGETS[target_name]
         app_block = env_block(ini, env_name)
@@ -142,6 +144,25 @@ def check(root: Path = ROOT) -> list[str]:
                     f"but tools/build_release.py merges {target_name} at "
                     f"{target['flash_freq']}"
                 )
+        # WS-844: flash_mode must be pinned explicitly too — inheriting the
+        # board default (QIO) breaks the runtime flash read path (WS-377).
+        if env_name in checked_mode_envs:
+            continue
+        checked_mode_envs.add(env_name)
+        want_mode = target.get("flash_mode", "dio").lower()
+        app_mode = kv(app_block, "board_build.flash_mode")
+        if app_mode is None:
+            problems.append(
+                f"[env:{env_name}] sets no board_build.flash_mode, but "
+                f"tools/build_release.py merges {target_name} with flash_mode "
+                f"{want_mode}"
+            )
+        elif app_mode.strip().lower() != want_mode:
+            problems.append(
+                f"[env:{env_name}] board_build.flash_mode = {app_mode!r}, but "
+                f"tools/build_release.py merges {target_name} with flash_mode "
+                f"{want_mode}"
+            )
 
     # 3) the app env must match it explicitly
     block = env_block(ini, ENV)

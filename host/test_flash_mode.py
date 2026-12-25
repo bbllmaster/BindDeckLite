@@ -150,3 +150,27 @@ def test_c3_merged_frequency_drift_fails(tmp_path):
     assert "esp32c3" in res.stdout
     assert "80m" in res.stdout
     assert "c3_dio" in res.stdout
+
+
+@pytest.mark.parametrize("env_name", ["esp32c3", "esp32c3_16mb"])
+def test_each_c3_env_must_declare_flash_mode_dio_explicitly(tmp_path, env_name):
+    """WS-844: 两个 C3 env 都必须显式写 flash_mode = dio。
+
+    只删掉其中一个 env 的 pin 时（另一个还在），原来的脚本仍然 OK ——
+    缺 pin 的 app 会继承平台默认的 QIO，必须让检查器退出码非 0。
+    """
+    root = copy_config(tmp_path)
+    ini = (root / "platformio.ini").read_text(encoding="utf-8")
+    match = re.search(rf"^\[env:{re.escape(env_name)}\].*?(?=^\[|\Z)", ini, re.S | re.M)
+    assert match, f"platformio.ini 里没有 [env:{env_name}]"
+    block = match.group(0)
+    mutated_block = block.replace("board_build.flash_mode = dio\n", "", 1)
+    assert mutated_block != block, f"[env:{env_name}] 不再 pin flash_mode"
+    (root / "platformio.ini").write_text(
+        ini.replace(block, mutated_block, 1), encoding="utf-8"
+    )
+
+    res = run_checker(root)
+    assert res.returncode == 1, res.stdout
+    assert env_name in res.stdout
+    assert "flash_mode" in res.stdout

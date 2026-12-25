@@ -362,6 +362,12 @@ def build_idf_bootloader(skip_build: bool, flash_size: str = "16MB") -> str:
     with it the flash header) differs. The header is asserted here so a stale
     or wrong sdkconfig can never be merged into a package: the 16 MB boards
     need a 16 MB header, the 4 MB DIO fallback needs 4 MB.
+
+    The mode and frequency are asserted too (WS-844): ``merge_bin`` overwrites
+    the merged image header with ``--flash_mode``/``--flash_freq``, so
+    ``verify_merged()`` downstream can never see what the underlying bootloader
+    was actually built for. A 4 MB / 80 MHz or QIO bootloader would otherwise
+    be silently merged into a package whose self-check prints freq=40m.
     """
     info = IDF_BOOTLOADERS[flash_size]
     path = info["path"]
@@ -377,12 +383,35 @@ def build_idf_bootloader(skip_build: bool, flash_size: str = "16MB") -> str:
         )
     with open(path, "rb") as f:
         hdr = f.read(4)
+    if len(hdr) < 4 or hdr[0] != IMAGE_MAGIC:
+        raise SystemExit(
+            "%s is not an ESP image header (first bytes %s, expected magic 0x%02X); "
+            "rebuild bl_idf with `pio run -d bl_idf -e %s`"
+            % (path, hdr.hex().upper() or "<empty>", IMAGE_MAGIC, env)
+        )
     size = FLASH_SIZE_CODES.get(hdr[3] >> 4, "unknown")
     if size != flash_size:
         raise SystemExit(
             "%s has a %s flash header - expected %s; rebuild bl_idf with "
             "CONFIG_ESPTOOLPY_FLASHSIZE_%s=y (pio run -d bl_idf -e %s)"
             % (path, size, flash_size, flash_size.upper(), env)
+        )
+    if hdr[2] != FLASH_MODE_NAMES["dio"]:
+        mode = FLASH_MODE_CODES.get(hdr[2], "unknown(0x%02x)" % hdr[2])
+        raise SystemExit(
+            "%s has a %s flash mode (header byte2=0x%02X) - expected DIO; "
+            "rebuild bl_idf with CONFIG_ESPTOOLPY_FLASHMODE_DIO=y "
+            "(pio run -d bl_idf -e %s)"
+            % (path, mode, hdr[2], env)
+        )
+    if hdr[3] & 0x0F != FLASH_FREQ_NAMES["40m"]:
+        freq = FLASH_FREQ_CODES.get(hdr[3] & 0x0F,
+                                    "unknown(0x%x)" % (hdr[3] & 0x0F))
+        raise SystemExit(
+            "%s has a %s flash frequency (header byte3=0x%02X) - expected 40m; "
+            "rebuild bl_idf with CONFIG_ESPTOOLPY_FLASHFREQ_40M=y "
+            "(pio run -d bl_idf -e %s)"
+            % (path, freq, hdr[3], env)
         )
     return path
 
