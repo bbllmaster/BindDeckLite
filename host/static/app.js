@@ -2385,17 +2385,28 @@ function wifiStripText(info, connected) {
 }
 
 /** 上次复位原因（WS-845）：与 renderSysinfo() 共用 sysinfoFor(devId).display.reset，
- *  取 esp_reset_reason() 码映射成首屏简短文案；未知码 / 未采样返回 null 整格隐藏。
- *  2/3 为看门狗复位，标红并提示反复重启；断连保留上次值并追加「· 离线」。 */
+ *  取 esp_reset_reason() 码映射成首屏简短文案；码表与 app.py 的 RESET_REASON_TEXT
+ *  （ESP-IDF 5.5 esp_reset_reason_t）逐码对齐，复用同一套 log.reset_* 文案。
+ *  0 / 未知码 / 未采样返回 null 整格隐藏；5/6/7 为看门狗复位，标红并提示反复重启；
+ *  断连保留上次值并追加「· 离线」。 */
 const RESET_STRIP_LABELS = {
-  1: "ui.strip_reset_poweron",
-  2: "ui.strip_reset_hw_wdt",
-  3: "ui.strip_reset_sw_wdt",
-  4: "log.reset_sw",
-  5: "log.reset_deep_sleep",
-  6: "ui.strip_reset_usb_cdc",
-  7: "log.reset_unknown",
+  1: "log.reset_poweron",
+  2: "log.reset_ext",
+  3: "log.reset_sw",
+  4: "log.reset_panic",
+  5: "log.reset_int_wdt",
+  6: "log.reset_task_wdt",
+  7: "log.reset_wdt",
+  8: "log.reset_deep_sleep",
+  9: "log.reset_brownout",
+  10: "log.reset_sdio",
+  11: "log.reset_usb",
+  12: "log.reset_jtag",
+  13: "log.reset_efuse",
+  14: "log.reset_glitch",
+  15: "log.reset_cpu_lockup",
 };
+const RESET_STRIP_WDT_CODES = new Set([5, 6, 7]);
 function resetStripText(info, connected) {
   const raw = info && info.display && info.display.reset;
   if (raw === null || raw === undefined || raw === "") return null;
@@ -2406,7 +2417,7 @@ function resetStripText(info, connected) {
   if (!key) return null;
   let text = t(key);
   if (!connected) text += " · " + t("ui.wifi_offline_suffix");
-  const bad = code === 2 || code === 3;
+  const bad = RESET_STRIP_WDT_CODES.has(code);
   return { text, bad, title: bad ? t("ui.strip_reset_wdt_title") : "" };
 }
 

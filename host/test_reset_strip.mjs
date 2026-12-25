@@ -4,16 +4,35 @@
 //
 // 断言对象是 host/static/app.js 里的**生产函数**（renderStatusStrip /
 // resetStripText），DOM 桩来自 app_harness.mjs，浏览器里跑的就是同一份代码。
+// 复位码文案由真实的 host/app.py.reset_reason_text() 生成（同一事实源），
+// 避免测试把错误的码表固化成预期；另有前后端逐码一致性用例防漂移。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadApp, readText } from "./app_harness.mjs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { loadApp, readText, HOST_DIR } from "./app_harness.mjs";
 
 const DEV = "aa:bb";
+
+/** 从真实后端取 esp_reset_reason() 文案，不在测试里复制生产码表。 */
+const BACKEND_RESETS = JSON.parse(execFileSync("python", [
+  "-c",
+  "import app, json; print(json.dumps({str(c): app.reset_reason_text(c) for c in list(range(16)) + [99]}, ensure_ascii=False))",
+], { cwd: fileURLToPath(HOST_DIR), encoding: "utf8" }));
+
+/** ESP-IDF 5.5 esp_reset_reason_t 真实码值锚点：防止前后端一起改错。 */
+const ESP_IDF_ANCHORS = {
+  2: "外部复位", 3: "软件重启", 4: "软件崩溃（panic）",
+  5: "中断看门狗", 6: "任务看门狗", 7: "看门狗",
+  8: "深度睡眠唤醒", 9: "掉电（欠压）", 11: "USB 复位",
+};
+const WDT_CODES = [5, 6, 7];
+const labelOf = (code) => BACKEND_RESETS[String(code)].replace(/\(\d+\)$/, "");
 
 /** 装上设备页状态条需要的 state，再跑生产 renderStatusStrip。 */
 function render(opts = {}) {
   const { connected = true, supported = true, flash, wifi } = opts;
-  const reset = "reset" in opts ? opts.reset : "上电(1)";
+  const reset = "reset" in opts ? opts.reset : BACKEND_RESETS["1"];
   const ctx = loadApp();
   const { host, el } = ctx;
   host.state.preview = false;
@@ -32,16 +51,46 @@ function render(opts = {}) {
   return { ctx, host, el };
 }
 
-test("reset=1（上电 / 掉电）：末尾出现「上次复位」格，正常色", () => {
-  const { el, host } = render({ reset: "上电(1)" });
+test("后端锚点：真实 app.py 文案与 ESP-IDF 5.5 esp_reset_reason_t 码值一致", () => {
+  for (const [code, label] of Object.entries(ESP_IDF_ANCHORS)) {
+    assert.equal(BACKEND_RESETS[code], `${label}(${code})`);
+  }
+});
+
+test("前后端逐码一致：0–15 的 strip 文案与 app.py reset_reason_text() 对齐，仅 5/6/7 告警", () => {
+  const { host } = render();
+  for (let code = 1; code <= 15; code++) {
+    const backend = BACKEND_RESETS[String(code)];
+    const expected = labelOf(code);
+    const bad = WDT_CODES.includes(code);
+    for (const reset of [backend, code]) {
+      const pure = host.resetStripText({ display: { reset } }, true);
+      assert.ok(pure, `code=${code} 不应隐藏`);
+      assert.equal(pure.text, expected, `code=${code} 文案应与后端一致`);
+      assert.equal(pure.bad, bad, `code=${code} 告警态错误`);
+      assert.equal(pure.title, bad ? "设备反复重启，检查引脚 / 电源 / 看门狗配置" : "");
+    }
+    const { el } = render({ reset: backend });
+    assert.equal(el("#stripResetCell").hidden, false, `code=${code} 应显示`);
+    assert.equal(el("#stripReset").textContent, expected, `code=${code} 首屏文案应与后端一致`);
+    assert.equal(el("#stripReset").classList.contains("bad"), bad, `code=${code} 首屏告警态错误`);
+    assert.equal(el("#stripReset").title, bad ? "设备反复重启，检查引脚 / 电源 / 看门狗配置" : "");
+  }
+  // 0 / 未知码按后端输出也不显示。
+  assert.equal(host.resetStripText({ display: { reset: BACKEND_RESETS["0"] } }, true), null);
+  assert.equal(host.resetStripText({ display: { reset: BACKEND_RESETS["99"] } }, true), null);
+});
+
+test("reset=1（上电）：末尾出现「上次复位」格，正常色", () => {
+  const { el, host } = render({ reset: BACKEND_RESETS["1"] });
 
   assert.equal(el("#stripResetCell").hidden, false);
-  assert.equal(el("#stripReset").textContent, "掉电重启 / 上电复位");
+  assert.equal(el("#stripReset").textContent, labelOf(1));
   assert.equal(el("#stripReset").classList.contains("bad"), false);
   assert.equal(el("#stripReset").title, "");
   assert.equal(el("#devStatusStrip").classList.contains("reset-hidden"), false);
-  const pure = host.resetStripText({ display: { reset: "上电(1)" } }, true);
-  assert.equal(pure.text, "掉电重启 / 上电复位");
+  const pure = host.resetStripText({ display: { reset: BACKEND_RESETS["1"] } }, true);
+  assert.equal(pure.text, labelOf(1));
   assert.equal(pure.bad, false);
   assert.equal(pure.title, "");
   // 其余格不受影响。
@@ -51,40 +100,34 @@ test("reset=1（上电 / 掉电）：末尾出现「上次复位」格，正常�
   assert.equal(el("#stripFw").textContent, "1.3.30");
 });
 
-test("reset=2 / 3（看门狗）：.bad 红字 + 反复重启 title", () => {
-  for (const [reset, label] of [["外部复位(2)", "硬件看门狗复位"],
-                                 ["中断看门狗(3)", "软件看门狗复位"],
-                                 [2, "硬件看门狗复位"],
-                                 [3, "软件看门狗复位"]]) {
-    const { el } = render({ reset });
+test("reset=5 / 6 / 7（中断 / 任务 / 通用看门狗）：.bad 红字 + 反复重启 title", () => {
+  for (const code of WDT_CODES) {
+    for (const reset of [BACKEND_RESETS[String(code)], code]) {
+      const { el } = render({ reset });
 
-    assert.equal(el("#stripResetCell").hidden, false, `reset=${String(reset)} 应显示`);
-    assert.equal(el("#stripReset").textContent, label);
-    assert.equal(el("#stripReset").classList.contains("bad"), true);
-    assert.match(el("#stripReset").title, /设备反复重启/);
-    assert.match(el("#stripResetCell").title, /设备反复重启/);
+      assert.equal(el("#stripResetCell").hidden, false, `reset=${String(reset)} 应显示`);
+      assert.equal(el("#stripReset").textContent, labelOf(code));
+      assert.equal(el("#stripReset").classList.contains("bad"), true);
+      assert.match(el("#stripReset").title, /设备反复重启/);
+      assert.match(el("#stripResetCell").title, /设备反复重启/);
+    }
   }
 });
 
-test("reset=4..7：各自中文文案，且不加告警态", () => {
-  const cases = [
-    ["软件重启(4)", "软件重启"],
-    ["深度睡眠唤醒(5)", "深度睡眠唤醒"],
-    ["USB 复位(6)", "USB-CDC 重新枚举"],
-    ["未知(7)", "未知"],
-  ];
-  for (const [reset, label] of cases) {
-    const { el } = render({ reset });
+test("reset=2 / 3 / 4 / 8 / 9 / 11（非看门狗）：各自中文文案，且不加告警态", () => {
+  for (const code of [2, 3, 4, 8, 9, 11]) {
+    const { el } = render({ reset: BACKEND_RESETS[String(code)] });
 
-    assert.equal(el("#stripResetCell").hidden, false, `reset=${reset} 应显示`);
-    assert.equal(el("#stripReset").textContent, label);
+    assert.equal(el("#stripResetCell").hidden, false, `code=${code} 应显示`);
+    assert.equal(el("#stripReset").textContent, labelOf(code));
     assert.equal(el("#stripReset").classList.contains("bad"), false);
     assert.equal(el("#stripReset").title, "");
   }
 });
 
 test("0 / 其它码 / 空值 / 未知文案：整格隐藏", () => {
-  for (const reset of [0, "0", "未知", "未知(99)", 99, "", null, undefined, "abc"]) {
+  for (const reset of [0, "0", BACKEND_RESETS["0"], "未知",
+                        BACKEND_RESETS["99"], 99, "", null, undefined, "abc"]) {
     const { el } = render({ reset });
 
     assert.equal(el("#stripResetCell").hidden, true, `reset=${String(reset)} 应隐藏`);
@@ -95,7 +138,7 @@ test("0 / 其它码 / 空值 / 未知文案：整格隐藏", () => {
 });
 
 test("旧固件（info.supported === false / 无 SYS:）：整格隐藏", () => {
-  const { el } = render({ supported: false, reset: "上电(1)", connected: false });
+  const { el } = render({ supported: false, reset: BACKEND_RESETS["1"], connected: false });
   assert.equal(el("#stripResetCell").hidden, true);
   assert.equal(el("#stripReset").textContent, "—");
   assert.equal(el("#devStatusStrip").classList.contains("reset-hidden"), true);
@@ -110,13 +153,13 @@ test("旧固件（info.supported === false / 无 SYS:）：整格隐藏", () => 
 });
 
 test("断连：保留上次值并追加「· 离线」", () => {
-  const normal = render({ reset: "上电(1)", connected: false });
+  const normal = render({ reset: BACKEND_RESETS["1"], connected: false });
   assert.equal(normal.el("#stripResetCell").hidden, false);
-  assert.equal(normal.el("#stripReset").textContent, "掉电重启 / 上电复位 · 离线");
+  assert.equal(normal.el("#stripReset").textContent, labelOf(1) + " · 离线");
   assert.equal(normal.el("#stripReset").classList.contains("bad"), false);
 
-  const wdt = render({ reset: "中断看门狗(3)", connected: false });
-  assert.equal(wdt.el("#stripReset").textContent, "软件看门狗复位 · 离线");
+  const wdt = render({ reset: BACKEND_RESETS["6"], connected: false });
+  assert.equal(wdt.el("#stripReset").textContent, labelOf(6) + " · 离线");
   assert.equal(wdt.el("#stripReset").classList.contains("bad"), true);
   assert.match(wdt.el("#stripReset").title, /设备反复重启/);
 });
@@ -125,7 +168,7 @@ test("七格全显示时列数为 7，任一可选格隐藏时列数随之减少
   const full = render({
     flash: 16384,
     wifi: { connected: true, ssid: "home", ip: "192.168.1.42", at: 1 },
-    reset: "上电(1)",
+    reset: BACKEND_RESETS["1"],
   });
   assert.equal(full.el("#stripFlash").hidden, false);
   assert.equal(full.el("#stripWifi").hidden, false);
@@ -134,7 +177,7 @@ test("七格全显示时列数为 7，任一可选格隐藏时列数随之减少
     assert.equal(full.el("#devStatusStrip").classList.contains(cls), false, `${cls} 不应存在`);
   }
 
-  const noWifi = render({ flash: 16384, reset: "上电(1)" });
+  const noWifi = render({ flash: 16384, reset: BACKEND_RESETS["1"] });
   assert.equal(noWifi.el("#devStatusStrip").classList.contains("wifi-hidden"), true);
   assert.equal(noWifi.el("#devStatusStrip").classList.contains("flash-hidden"), false);
   assert.equal(noWifi.el("#devStatusStrip").classList.contains("reset-hidden"), false);
