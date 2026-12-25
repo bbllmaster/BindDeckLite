@@ -14,11 +14,18 @@ import { loadApp, readText, HOST_DIR } from "./app_harness.mjs";
 
 const DEV = "aa:bb";
 
-/** 从真实后端取 esp_reset_reason() 文案，不在测试里复制生产码表。 */
+/** 从真实后端取 esp_reset_reason() 文案，不在测试里复制生产码表。
+ *  Windows runner 的 Python stdout 默认 cp1252，无法写出 RESET_REASON_TEXT 的中文；
+ *  同时用 -X utf8 与 PYTHONIOENCODING 强制 UTF-8，避免子进程因编码失败。 */
 const BACKEND_RESETS = JSON.parse(execFileSync("python", [
+  "-X", "utf8",
   "-c",
   "import app, json; print(json.dumps({str(c): app.reset_reason_text(c) for c in list(range(16)) + [99]}, ensure_ascii=False))",
-], { cwd: fileURLToPath(HOST_DIR), encoding: "utf8" }));
+], {
+  cwd: fileURLToPath(HOST_DIR),
+  encoding: "utf8",
+  env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+}));
 
 /** ESP-IDF 5.5 esp_reset_reason_t 真实码值锚点：防止前后端一起改错。 */
 const ESP_IDF_ANCHORS = {
