@@ -118,6 +118,18 @@ def test_unknown_image_chip_id_is_blocked_when_device_chip_is_known():
     assert "ota_binddecklite_esp32_" in str(err)
 
 
+def test_short_header_is_never_formatted_as_hex(monkeypatch):
+    """WS-792: _ota_image_chip_id() 长度不足返回 None，拼 hex 前必须判空。"""
+    assert app._ota_image_chip_id(b"\x00" * 10) is None
+    assert getattr(app._ota_validate_image(b"\x00" * 10, SLOT_4MB, "ESP32"),
+                   "code", "") == "error.ota_too_small"
+    # 即使长度顺序调整让 None 流到调用方，也不能抛 TypeError。
+    monkeypatch.setattr(app, "_ota_image_chip_id", lambda _data: None)
+    err = app._ota_validate_image(make_image(CHIP_UNKNOWN), SLOT_4MB, "ESP32")
+    assert getattr(err, "code", "") == "error.ota_chip_unknown"
+    assert "0x????" in str(err)
+
+
 def test_unknown_device_chip_is_not_blocked():
     img = make_image(CHIP_ESP32)
     assert app._ota_validate_image(img, SLOT_4MB, "ESP32-S9") == ""

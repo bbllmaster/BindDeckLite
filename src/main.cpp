@@ -1146,7 +1146,10 @@ static String cfgPage(const KeysForm* form = nullptr) {
   h += F("<style>body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px}"
     "input,select{width:100%;padding:6px;box-sizing:border-box}"
     "table{width:100%;border-collapse:collapse}td{padding:3px}"
-    ".err{background:#fdecea;border:1px solid #d93025;color:#8c1d18;padding:8px 10px;"
+    // WS-809: keep the first line of an error banner clear of #themeBtn
+    // (position:fixed;top:8px;right:8px) even on a 320 px screen.
+    ".err{background:#fdecea;border:1px solid #d93025;color:#8c1d18;"
+    "padding:8px 10px;padding-right:3.2em;"
     "border-radius:6px;margin:0 0 12px;font-size:14px;word-break:break-word}"
     ".err ul{margin:6px 0 0;padding-left:18px}"
     ".bad input{border:2px solid #d93025;background:#fff5f5}"

@@ -64,6 +64,12 @@ def test_chinese_and_spaced_ssid_is_verbatim():
     assert got["ip"] == "192.168.31.7"
 
 
+def test_ssid_leading_and_trailing_spaces_are_verbatim():
+    """WS-797: 合法 SSID 可含首尾空格；只去行尾 \\r\\n，不能对 SSID strip。"""
+    got = host_app.parse_wifi_info(" home ,192.168.1.42\r\n")
+    assert got == {"connected": True, "ssid": " home ", "ip": "192.168.1.42"}
+
+
 def test_connected_without_a_usable_ip_drops_the_address():
     got = host_app.parse_wifi_info("home,0.0.0.0")
     assert got == {"connected": True, "ssid": "home", "ip": ""}

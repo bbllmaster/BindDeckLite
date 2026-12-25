@@ -200,8 +200,17 @@ def test_scan_list_rows_and_bars_are_repainted_for_dark(pages):
     ``[data-theme=dark]`` 区间内，浅色规则不算数。
     """
     rules = _dark_rules(pages["cfg"])
-    assert "#wifiScanList li" in rules
+    # WS-809: 旧断言 "#wifiScanList li" 在浅色 li.sel 上就已为真，属于假通过。
+    # 必须钉住深色块里带 border-color 的那条规则，删掉它就应变红。
+    assert re.search(r"#wifiScanList li,[^{]*\{[^}]*border-color", rules), rules
     assert ".scanBars" in rules
+
+
+def test_error_banner_clears_fixed_theme_button(pages):
+    """WS-809: .err 首行留右侧间距，避免被固定定位的 #themeBtn 压住。"""
+    html = pages["cfg"]
+    assert re.search(r"\.err\{[^}]*padding-right:3\.2em", html), \
+        ".err 没有为右上角 #themeBtn 留出空间"
 
 
 def test_disabled_buttons_stay_grey_in_dark(pages):

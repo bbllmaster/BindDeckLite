@@ -120,15 +120,26 @@ def test_valid_index_eleven_is_counted():
         f"BTN:{DEV}:１２",  # 全角 12：不是 ASCII 数字
         "BTN:dev:²",  # isdigit() 为真但 int() 会抛，必须安全返回 -1
         f"BTN:{DEV}:999",
+        "BTN:D1:" + "9" * 5000,      # WS-786: 超过 CPython int() 4300 位上限
     ],
 )
 def test_malformed_btn_never_lands_on_key_zero(line):
+    app._events.clear()
     app._on_line(DEV, line)
 
     # 计数表里不能出现这台设备（一次合法按键都没有）。
     assert _status()["press_stats"].get(DEV) is None
     # 也不能点亮第 1 颗键：last_press 的 shape 不变，下标是 -1（不匹配任何行）。
     assert app._last_press[DEV][0] == -1
+    # WS-786: 畸形行不该再写一条 info 级「按键 0」事件误导日志。
+    assert not [e for e in app._events if e["kind"] == "key"], app._events
+
+
+def test_parse_btn_index_rejects_oversized_digits_without_value_error():
+    """WS-786: >4300 位 ASCII 数字曾经让 int(raw) 抛 ValueError。"""
+    assert app._parse_btn_index("BTN:D1:" + "9" * 5000) == -1
+    assert app._parse_btn_index("BTN:D1:" + "0" * 4301) == -1
+    assert app._parse_btn_index("BTN:D1:00") == 0       # 两位以内仍按十进制解析
 
 
 def test_parse_btn_index_accepts_only_plain_decimal_in_range():
@@ -173,6 +184,22 @@ def test_devices_do_not_share_counts():
     assert stats["devB"]["counts"] == {"1": 2}
     assert stats["devA"]["total"] == 1
     assert stats["devB"]["total"] == 2
+
+
+def test_clearbond_reclaims_press_stats_and_last_press(monkeypatch, _isolated_stats):
+    """WS-786: 换绑路径顺带清理 _press_stats 空条目，与 _last_press 同步。"""
+    monkeypatch.setattr(app, "send",
+                        lambda dev_id, cmd: {"sent": True, "via": ["ble"]})
+    _press(2)
+    assert DEV in app._press_stats and DEV in app._last_press
+
+    resp = app.app.test_client().post(f"/api/device/{DEV}/clearbond")
+    assert resp.status_code == 200
+
+    assert DEV not in app._press_stats
+    assert DEV not in app._last_press
+    assert DEV not in _status()["press_stats"]
+    assert _isolated_stats == [], "清理内存态不能写 config.json"
 
 
 def test_counting_never_writes_config_json(tmp_path, monkeypatch, _isolated_stats):
