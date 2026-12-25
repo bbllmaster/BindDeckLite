@@ -2384,8 +2384,35 @@ function wifiStripText(info, connected) {
   return text;
 }
 
-/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / 闪存 / WiFi（有应答才出现），
- *  固定事实源。完整字段（复位原因 / NVS / 地址 / 采样时间 / 告警）在下方「详细信息」里。 */
+/** 上次复位原因（WS-845）：与 renderSysinfo() 共用 sysinfoFor(devId).display.reset，
+ *  取 esp_reset_reason() 码映射成首屏简短文案；未知码 / 未采样返回 null 整格隐藏。
+ *  2/3 为看门狗复位，标红并提示反复重启；断连保留上次值并追加「· 离线」。 */
+const RESET_STRIP_LABELS = {
+  1: "ui.strip_reset_poweron",
+  2: "ui.strip_reset_hw_wdt",
+  3: "ui.strip_reset_sw_wdt",
+  4: "log.reset_sw",
+  5: "log.reset_deep_sleep",
+  6: "ui.strip_reset_usb_cdc",
+  7: "log.reset_unknown",
+};
+function resetStripText(info, connected) {
+  const raw = info && info.display && info.display.reset;
+  if (raw === null || raw === undefined || raw === "") return null;
+  const str = String(raw).trim();
+  const m = str.match(/\((\d+)\)\s*$/);
+  const code = m ? Number(m[1]) : (/^\d+$/.test(str) ? Number(str) : null);
+  const key = code !== null && RESET_STRIP_LABELS[code];
+  if (!key) return null;
+  let text = t(key);
+  if (!connected) text += " · " + t("ui.wifi_offline_suffix");
+  const bad = code === 2 || code === 3;
+  return { text, bad, title: bad ? t("ui.strip_reset_wdt_title") : "" };
+}
+
+/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / 闪存 / WiFi / 上次复位
+ *  （后三项有真实值才出现），固定事实源。完整字段（NVS / 地址 / 采样时间 /
+ *  告警）在下方「详细信息」里。 */
 function renderStatusStrip() {
   const conn = $("#stripConn");
   if (!conn) return;
@@ -2422,10 +2449,24 @@ function renderStatusStrip() {
     wifiVal.textContent = wifiText === null ? "—" : wifiText;
     wifiVal.className = info && info.wifi && info.wifi.connected ? "" : "muted";
   }
+  // 上次复位：与「详细信息」同源（display.reset），不新增请求；旧固件整格隐藏。
+  const reset = info && info.supported === false ? null : resetStripText(info, connected);
+  const resetCell = $("#stripResetCell");
+  const resetVal = $("#stripReset");
+  if (resetCell) {
+    resetCell.hidden = reset === null;
+    resetCell.title = reset ? reset.title : "";
+  }
+  if (resetVal) {
+    resetVal.textContent = reset ? reset.text : "—";
+    resetVal.className = reset && reset.bad ? "bad" : "";
+    resetVal.title = reset ? reset.title : "";
+  }
   const strip = $("#devStatusStrip");
   if (strip) {
     strip.classList.toggle("flash-hidden", flashText === null);
     strip.classList.toggle("wifi-hidden", wifiText === null);
+    strip.classList.toggle("reset-hidden", reset === null);
   }
   if (otaBusy()) {
     uptime.textContent = t("ui.ota_running_badge");
