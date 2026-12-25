@@ -335,7 +335,8 @@ test("UI: 未知 chip_id 显示原始十六进制并挡住、零请求", async (
   const { host, registry, sandbox } = await loadApp("ESP32");
   await host.handleOtaFile(fakeOtaFile("ota_binddecklite_x_v1.3.15.bin", CHIP_ID.unknown));
 
-  assert.equal(registry["#otaCheckChip"][0].textContent, "0x0013 · 无法确认芯片是否匹配");
+  assert.equal(registry["#otaCheckChip"][0].textContent,
+    "0x0013 · 无法确认芯片是否匹配 · 已阻止升级");
   assert.equal(registry["#btnOtaNext"][0].disabled, true, "设备已知 + 表外 id 必须挡住");
   const err = registry["#otaCheckError"][0];
   assert.equal(err.hidden, false);
@@ -381,6 +382,28 @@ test("UI: 设备芯片未知（旧固件无 FW_CHIP）→ 只提示、不阻断"
   assert.equal(registry["#otaCheckChip"][0].textContent, "ESP32-C3 · 无法确认芯片是否匹配");
   assert.equal(registry["#btnOtaNext"][0].disabled, false);
   assert.equal(registry["#otaCheckError"][0].hidden, true);
+});
+
+test("UI: 表外 id 行内阻止文案在中英两套 locale 都存在，且不阻断时不多写", async () => {
+  const { host, sandbox } = await loadApp("ESP32");
+  const unknown = otaChipMatch(otaImageChip(imageBuffer(CHIP_ID.unknown)), "ESP32");
+  assert.equal(unknown.block, true);
+  assert.equal(host.otaChipRowText(unknown),
+    "0x0013 · 无法确认芯片是否匹配 · 已阻止升级");
+
+  const zh = JSON.parse(readFileSync(new URL("./locales/zh-CN.json", import.meta.url), "utf8"));
+  const en = JSON.parse(readFileSync(new URL("./locales/en-US.json", import.meta.url), "utf8"));
+  assert.equal(zh["ota.chip_blocked"], "已阻止升级");
+  assert.equal(typeof en["ota.chip_blocked"], "string");
+
+  sandbox.i18n.setMessages(en, "en-US");
+  assert.equal(host.otaChipRowText(unknown),
+    "0x0013 · Cannot confirm the chip matches · Upgrade blocked");
+  // 设备未知（不阻断）时不能写「已阻止升级」。
+  const unblocked = otaChipMatch(otaImageChip(imageBuffer(CHIP_ID.unknown)), "");
+  assert.equal(unblocked.block, false);
+  assert.equal(host.otaChipRowText(unblocked),
+    "0x0013 · Cannot confirm the chip matches");
 });
 
 test("UI: 判据只认 fw.chip，不拿 state.cfg.chip 兜底", async () => {

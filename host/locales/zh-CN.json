@@ -593,6 +593,7 @@
   "ota.chip_mismatch": "{image} ≠ 当前设备 {device}",
   "ota.chip_ok": "{image} · 与设备一致",
   "ota.chip_unknown": "无法确认芯片是否匹配",
+  "ota.chip_blocked": "已阻止升级",
   "ota.close": "关闭",
   "ota.compat_ack_required": "请先勾选「我了解风险，仍然继续」",
   "ota.compat_block_body": "降级后这些输入会被旧固件当成键盘键发出，可能在当前窗口里打出字符。",

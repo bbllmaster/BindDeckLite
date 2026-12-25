@@ -593,6 +593,7 @@
   "ota.chip_mismatch": "{image} ≠ current device {device}",
   "ota.chip_ok": "{image} · matches the device",
   "ota.chip_unknown": "Cannot confirm the chip matches",
+  "ota.chip_blocked": "Upgrade blocked",
   "ota.close": "Close",
   "ota.compat_ack_required": "Tick \"I understand the risk and want to continue\" first",
   "ota.compat_block_body": "After the downgrade the old firmware sends these inputs as keyboard keys, which can type characters into the focused window.",

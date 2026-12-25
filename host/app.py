@@ -998,6 +998,8 @@ _sysinfo_lock = threading.RLock()
 
 # How long CMD:SYSINFO may take before we call the firmware "unsupported".
 SYSINFO_TIMEOUT = 2.0
+# WS-797: SYS: 已回、WIFI_INFO: 不回时只给 WiFi 一小段宽限，别吃满整个 deadline。
+WIFI_ANSWER_GRACE = 0.2
 
 # WS-707: one pending SLEEP:* wait per device (same cross-thread hand-over as
 # _sysinfo_windows): the BLE line callback runs on another thread than the
@@ -2834,11 +2836,12 @@ def parse_wifi_info(payload: str):
     A still-connected deck that reports ``0.0.0.0`` keeps ``connected`` true
     but loses the unusable IP; the UI then shows the SSID alone.
     """
-    text = (payload or "").strip()
+    # 只去行尾 \r\n：SSID 是用户命名的，首尾空格属于名字本身（WS-797）。
+    text = (payload or "").rstrip("\r\n")
     ssid, sep, ip = text.rpartition(",")
     if not sep:
         return None
-    ssid, ip = ssid.strip(), ip.strip()
+    ip = ip.strip()
     if ssid == WIFI_DISCONNECTED and ip == WIFI_NO_IP:
         return {"connected": False, "ssid": "", "ip": ""}
     if ip == WIFI_NO_IP:
@@ -3043,6 +3046,10 @@ def _parse_btn_index(line: str) -> int:
     # 会从「不计数」升级成把 BLE 回调打挂。
     if not (raw.isascii() and raw.isdigit()):
         return -1
+    # CPython 的 int() 有 4300 位上限：超长数字先在字符串层挡掉，
+    # 免得畸形行把 BLE 回调打挂（异常会变成「按键 0」之外更难查的故障）。
+    if len(raw) > 2:
+        return -1
     idx = int(raw)
     return idx if 0 <= idx < INPUT_COUNT_12KEY else -1
 
@@ -3106,9 +3113,11 @@ def _on_line(dev_id: str, line: str):
         with _lock:
             _last_press[dev_id] = (idx, time.time())
         _record_key_press(dev_id, idx)
-        with _lock:
-            cfg_now = _config["devices"].get(dev_id)
-        add_event("key", _input_label(cfg_now, idx), dev_id)
+        if idx >= 0:
+            # 畸形行不是一次按键：别写「按键 0」的 info 事件误导日志。
+            with _lock:
+                cfg_now = _config["devices"].get(dev_id)
+            add_event("key", _input_label(cfg_now, idx), dev_id)
         _run_action_for(dev_id, idx)
         return
     if line.startswith("LAYOUT:"):
@@ -4202,13 +4211,15 @@ def read_sysinfo(dev_id: str, timeout: float = SYSINFO_TIMEOUT) -> dict:
             # 「已断开，非实时」. Not a firmware-support statement.
             return {"ok": False, "supported": None, "at": None,
                     "reason": "disconnected"}
-        # Sent back-to-back so the two answers share one deadline: a deck that
-        # answers SYSINFO in ~50 ms still leaves ~2 s for WIFI_INFO, and an old
-        # deck that ignores both costs no more than the existing timeout.
+        # Sent back-to-back so the two answers share one deadline: WIFI_INFO
+        # gets the remaining time capped at WIFI_ANSWER_GRACE once SYS: arrives,
+        # and a deck that ignores both costs no more than the existing timeout.
         send(dev_id, "CMD:GET_WIFI")
         completed = window.wait(max(0.0, deadline - time.monotonic()))
         payload = window.result()
-        wifi_window.wait(max(0.0, deadline - time.monotonic()))
+        wifi_remaining = max(0.0, deadline - time.monotonic())
+        wifi_window.wait(min(wifi_remaining, WIFI_ANSWER_GRACE)
+                         if completed else wifi_remaining)
         wifi_raw = wifi_window.result()
     finally:
         with _sysinfo_lock:
@@ -6976,7 +6987,14 @@ def api_device_action(dev_id, action):
     if action == "clearbond":
         # WS-321: drop the persisted host binding so a new central can become
         # the HID primary. The device ACKs on the same CFG channel.
-        return jsonify(send(dev_id, "CMD:CLEARBOND"))
+        result = send(dev_id, "CMD:CLEARBOND")
+        if result.get("sent"):
+            # WS-786: 换绑后旧设备的按键计数与最近按键不该留着串到新绑定上，
+            # 与 _last_press 一起清掉（内存态，不写 config.json）。
+            with _lock:
+                _last_press.pop(dev_id, None)
+                _press_stats.pop(dev_id, None)
+        return jsonify(result)
     if action == "sleep":
         # WS-707: unlike the other actions this one *waits* for the answer
         # (SLEEP:ok / SLEEP:no_wake, max 2 s) so the UI can say what happened.
@@ -7549,10 +7567,12 @@ def _ota_validate_image(file_data: bytes, slot_cap: int,
             image_name = _ota_image_chip(file_data)
             prefix = _OTA_CHIP_PREFIX.get(device_name, "ota_binddecklite_")
             if not image_name:
-                # n >= 0x30 above, so the 24-byte header is always present here.
+                # n >= 0x30 above, so the 24-byte header is normally present;
+                # still guard a short/missing header (None) before hex formatting.
+                chip_id = _ota_image_chip_id(file_data)
+                hex_id = "0x%04X" % chip_id if chip_id is not None else "0x????"
                 return t("error.ota_chip_unknown",
-                         hex="0x%04X" % _ota_image_chip_id(file_data),
-                         device=device_name, prefix=prefix)
+                         hex=hex_id, device=device_name, prefix=prefix)
             if image_name != device_name:
                 return t("error.ota_chip_mismatch",
                          image=image_name, device=device_name, prefix=prefix)

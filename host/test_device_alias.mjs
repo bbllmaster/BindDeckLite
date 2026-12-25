@@ -127,42 +127,24 @@ function twoDevices() {
   ];
 }
 
-test("改名中途切设备：别名写回提交时那台，B 的 hero / 草稿 / 提示都不动", async () => {
+test("改名中途切设备：别名写回提交时那台，B 的 hero / 编辑器 / 提示都不动", async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const urls = [];
-  const { host, el } = loadApp({
-    fetch: async (url) => {
-      // 启动时的 /api/status 等照样断网（和默认桩一致），只放行改名请求。
-      if (!url.includes("/alias")) throw new Error("no network in test");
-      urls.push(url);
-      await gate;
-      return { ok: true, status: 200, json: async () => ({ ok: true, alias: DESK }) };
-    },
-  });
-
-  const s = host.state;
-  s.devices = twoDevices();
-  s.selected = A;
-  s.cfg = { dev_id: A, name: NAME_A };
-  s.buckets.set(A, { cfg: { dev_id: A, name: NAME_A } });
-  s.buckets.set(B, { cfg: { dev_id: B, name: NAME_B } });
-  s.deviceRows.set(A, deviceRow());
-  s.deviceRows.set(B, deviceRow());
-
-  el("#devName").textContent = NAME_A;
-  el("#devAliasEditor").hidden = false;
-  el("#devAliasInput").value = DESK;
+  const fetch = async (url) => {
+    // 启动时的 /api/status 等照样断网（和默认桩一致），只放行改名请求。
+    if (!url.includes("/alias")) throw new Error("no network in test");
+    urls.push(url);
+    await gate;
+    return { ok: true, status: 200, json: async () => ({ ok: true, alias: DESK }) };
+  };
+  const { host, el, s } = aliasApp(fetch);
   // 启动时的断网提示不属于本次改名，先清掉再做「没弹成功提示」的断言。
   el("#noticeCenter").children.length = 0;
 
   const pending = host.saveAlias();
-  // 请求还在飞：用户切到 B 并开始改 B 的名字。
-  s.selected = B;
-  s.cfg = { dev_id: B, name: NAME_B };
-  el("#devName").textContent = NAME_B;
-  el("#devAliasEditor").hidden = false;
-  el("#devAliasInput").value = "客厅";
+  // 真实切换入口：selectDevice() → closeAliasEditor()，不手改 state.selected。
+  await host.selectDevice(B);
   release();
   await pending;
 
@@ -171,11 +153,12 @@ test("改名中途切设备：别名写回提交时那台，B 的 hero / 草稿 
   // A 的缓存与侧栏行拿到新名字。
   assert.equal(s.buckets.get(A).cfg.alias, DESK);
   assert.equal(s.devices.find((d) => d.dev_id === A).alias, DESK);
-  // B 的当前配置没有被打上 A 的别名，hero / 编辑草稿原样保留。
+  // B 的当前配置没有被打上 A 的别名；切设备经 closeAliasEditor() 关了编辑框、
+  // 清空输入，hero 仍是 B，也不弹 A 的「已重命名为…」成功提示。
   assert.equal("alias" in s.cfg, false);
   assert.equal(el("#devName").textContent, NAME_B);
-  assert.equal(el("#devAliasInput").value, "客厅");
-  // 也不弹 A 的「已重命名为…」成功提示。
+  assert.equal(el("#devAliasEditor").hidden, true);
+  assert.equal(el("#devAliasInput").value, "");
   assert.equal(el("#noticeCenter").children.length, 0);
 });
 
@@ -282,6 +265,8 @@ test("切走后请求失败：错误行留给 B，只弹一条 bad 提示", asyn
   const notices = el("#noticeCenter").children;
   assert.equal(notices.length, 1);
   assert.equal(notices[0].classList.contains("bad"), true);
+  const notice = notices[0].children[0];   // .notice-text
+  assert.match(notice.textContent, /写盘失败/);
 });
 
 test("切到 B 后保存：aliasSaving 已复位，会真的对 B 再发一次请求", async () => {

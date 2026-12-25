@@ -32,6 +32,7 @@ Run::
 
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -226,6 +227,7 @@ def test_read_sysinfo_detects_wrap_through_the_request_path(monkeypatch):
 
     def fake_send(d, cmd):
         # WS-793 让 GET_WIFI 搭同一趟采样；这条用例只关心 SYS: 的应答。
+        assert cmd in ("CMD:SYSINFO", "CMD:GET_WIFI")
         if cmd == "CMD:SYSINFO":
             host_app._on_line(d, "SYS:" + next(lines))
         return {"sent": True, "via": ["ble"]}
@@ -239,12 +241,21 @@ def test_read_sysinfo_detects_wrap_through_the_request_path(monkeypatch):
     assert second["notes"]["uptime_wrap"] == "设备计时已回绕"
 
 
+# --- WiFi line ------------------------------------------------------------
+
+def test_parse_wifi_info_keeps_ssid_edge_spaces():
+    """WS-797: 只去行尾 \\r\\n，SSID 首尾空格是名字本身，不能 strip 掉。"""
+    got = host_app.parse_wifi_info(" home ,192.168.1.42\r\n")
+    assert got == {"connected": True, "ssid": " home ", "ip": "192.168.1.42"}
+
+
 # --- request path ---------------------------------------------------------
 
 def test_read_sysinfo_round_trip(monkeypatch):
     """The SYS: line arrives on another thread; the request must complete."""
     def fake_send(dev_id, cmd):
         # WS-793：GET_WIFI 与 SYSINFO 同批发送，这里只回 SYS:。
+        assert cmd in ("CMD:SYSINFO", "CMD:GET_WIFI")
         if cmd == "CMD:SYSINFO":
             host_app._on_line(dev_id, "SYS:" + FULL_LINE)
         return {"sent": True, "via": ["ble"]}
@@ -257,6 +268,27 @@ def test_read_sysinfo_round_trip(monkeypatch):
     assert result["sample"]["uptime"] == 11520
     assert result["display"]["reset"] == "上电(1)"
     assert host_app.sysinfo_snapshot()["dev-roundtrip"]["ok"] is True
+
+
+def test_read_sysinfo_does_not_wait_full_deadline_for_silent_wifi(monkeypatch):
+    """WS-797: SYS: 已回但 WIFI_INFO: 不回时，采样不能吃满 2 s deadline。"""
+    def fake_send(dev_id, cmd):
+        assert cmd in ("CMD:SYSINFO", "CMD:GET_WIFI")
+        if cmd == "CMD:SYSINFO":
+            host_app._on_line(dev_id, "SYS:" + FULL_LINE)
+        return {"sent": True, "via": ["ble"]}
+
+    monkeypatch.setattr(host_app, "send", fake_send)
+    dev = "dev-wifi-silent-deadline"
+    host_app._sysinfo.pop(dev, None)
+    durations = []
+    for _ in range(3):
+        start = time.monotonic()
+        result = host_app.read_sysinfo(dev, timeout=2.0)
+        durations.append(time.monotonic() - start)
+        assert result["ok"] is True
+
+    assert max(durations) < 0.3, "只回 SYS: 的单次采样耗时 %s（目标 < 300ms）" % durations
 
 
 def test_read_sysinfo_timeout_means_unsupported(monkeypatch):

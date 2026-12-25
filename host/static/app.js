@@ -5674,7 +5674,11 @@ function otaChipMatchForDevice(ota) {
 /** 第四行「芯片」的文案；error 文案单独走 error.ota_chip_*。 */
 function otaChipRowText(match) {
   if (!match || match.level === "unknown") {
-    const base = t("ota.chip_unknown");
+    // WS-792: 表外 id 且设备已知时会阻断升级，行内也要写明，别让读者以为只是提醒。
+    const blocked = match && match.reason === "image" && match.block;
+    const base = blocked
+      ? `${t("ota.chip_unknown")} · ${t("ota.chip_blocked")}`
+      : t("ota.chip_unknown");
     if (!match) return base;
     // 表外 id 补原始十六进制；设备未知但镜像已知时补镜像名，便于对照。
     const prefix = match.imageKnown ? match.imageName : match.imageHex;

@@ -396,3 +396,58 @@ test("点恢复前先把挂起的动作编辑落盘，旧存档覆盖不了它�
   assert.equal(state.cfg.keys[0].action.value, "hello",
     "未下发的动作编辑不能被存档旧值覆盖");
 });
+
+test("落盘失败（500）时中止恢复：只发这一次保存，不发预览/apply，草稿保留并提示", async () => {
+  const ctx = fresh();
+  const draft = scrambledCfg();
+  draft.keys[0].action = { type: "text", value: "hello", macro: [] };
+  const state = selectC3(ctx, draft);
+  state.buckets.set("AA:BB:CC:DD:EE:03", {
+    cfg: draft, applied: JSON.parse(JSON.stringify(draft)),
+    lastResult: null, lastApply: null, ota: null, otaFile: null, otaStep: null,
+  });
+  state.saveTimer = 123;              // 尚未触发的 500 ms 自动保存
+  elResetStubs(ctx);
+
+  const calls = [];
+  const confirms = [];
+  ctx.sandbox.confirm = () => { confirms.push(1); return true; };
+  ctx.sandbox.fetch = async (path, opts) => {
+    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    if (path.indexOf("/api/config/") === 0) {
+      calls.push({ kind: "save", body });
+      return { ok: false, status: 500, statusText: "Internal Server Error",
+               json: async () => ({ ok: false, error: "写盘失败" }) };
+    }
+    if (path.indexOf("/reset-defaults") >= 0) {
+      calls.push({ kind: body && body.preview ? "preview" : "apply", body });
+      return { ok: true, status: 200, statusText: "OK",
+               json: async () => ({ ok: true, cfg: defaultCfg(), changed: ["pins"],
+                                    already_default: false }) };
+    }
+    return { ok: true, status: 200, statusText: "OK", json: async () => ({}) };
+  };
+
+  await ctx.host.requestResetDefaults();
+
+  assert.equal(calls.length, 1, "落盘失败后不能继续发预览或 apply");
+  assert.equal(calls[0].kind, "save");
+  assert.equal(calls[0].body.keys[0].action.value, "hello");
+  assert.equal(confirms.length, 0, "落盘失败不应弹恢复确认框");
+  assert.equal(state.cfg, draft, "草稿对象不能被替换");
+  assert.equal(state.cfg.keys[0].action.value, "hello", "最新动作必须保留");
+  const notices = ctx.el("#noticeCenter").children;
+  assert.ok(notices.length >= 1, "应有落盘失败的 toast 提示");
+  assert.equal(notices[0].classList.contains("bad"), true);
+  assert.match(notices[0].children[0].textContent, /保存失败：.*写盘失败/);
+});
+
+/** 隔离渲染与引脚重算，避免假 DOM 噪音（与上面的用例一致）。 */
+function elResetStubs(ctx) {
+  ctx.sandbox.renderKeys = () => {};
+  ctx.sandbox.renderEncoder = () => {};
+  ctx.sandbox.renderPins = () => {};
+  ctx.sandbox.renderDeviceMeta = () => {};
+  ctx.sandbox.renderCfgStatus = () => {};
+  ctx.sandbox.validatePins = () => [];
+}
