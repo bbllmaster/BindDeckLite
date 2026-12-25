@@ -2384,8 +2384,46 @@ function wifiStripText(info, connected) {
   return text;
 }
 
-/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / 闪存 / WiFi（有应答才出现），
- *  固定事实源。完整字段（复位原因 / NVS / 地址 / 采样时间 / 告警）在下方「详细信息」里。 */
+/** 上次复位原因（WS-845）：与 renderSysinfo() 共用 sysinfoFor(devId).display.reset，
+ *  取 esp_reset_reason() 码映射成首屏简短文案；码表与 app.py 的 RESET_REASON_TEXT
+ *  （ESP-IDF 5.5 esp_reset_reason_t）逐码对齐，复用同一套 log.reset_* 文案。
+ *  0 / 未知码 / 未采样返回 null 整格隐藏；5/6/7 为看门狗复位，标红并提示反复重启；
+ *  断连保留上次值并追加「· 离线」。 */
+const RESET_STRIP_LABELS = {
+  1: "log.reset_poweron",
+  2: "log.reset_ext",
+  3: "log.reset_sw",
+  4: "log.reset_panic",
+  5: "log.reset_int_wdt",
+  6: "log.reset_task_wdt",
+  7: "log.reset_wdt",
+  8: "log.reset_deep_sleep",
+  9: "log.reset_brownout",
+  10: "log.reset_sdio",
+  11: "log.reset_usb",
+  12: "log.reset_jtag",
+  13: "log.reset_efuse",
+  14: "log.reset_glitch",
+  15: "log.reset_cpu_lockup",
+};
+const RESET_STRIP_WDT_CODES = new Set([5, 6, 7]);
+function resetStripText(info, connected) {
+  const raw = info && info.display && info.display.reset;
+  if (raw === null || raw === undefined || raw === "") return null;
+  const str = String(raw).trim();
+  const m = str.match(/\((\d+)\)\s*$/);
+  const code = m ? Number(m[1]) : (/^\d+$/.test(str) ? Number(str) : null);
+  const key = code !== null && RESET_STRIP_LABELS[code];
+  if (!key) return null;
+  let text = t(key);
+  if (!connected) text += " · " + t("ui.wifi_offline_suffix");
+  const bad = RESET_STRIP_WDT_CODES.has(code);
+  return { text, bad, title: bad ? t("ui.strip_reset_wdt_title") : "" };
+}
+
+/** 首屏状态条：连接 / 运行时长 / 可用空间 / 固件版本 / 闪存 / WiFi / 上次复位
+ *  （后三项有真实值才出现），固定事实源。完整字段（NVS / 地址 / 采样时间 /
+ *  告警）在下方「详细信息」里。 */
 function renderStatusStrip() {
   const conn = $("#stripConn");
   if (!conn) return;
@@ -2422,10 +2460,24 @@ function renderStatusStrip() {
     wifiVal.textContent = wifiText === null ? "—" : wifiText;
     wifiVal.className = info && info.wifi && info.wifi.connected ? "" : "muted";
   }
+  // 上次复位：与「详细信息」同源（display.reset），不新增请求；旧固件整格隐藏。
+  const reset = info && info.supported === false ? null : resetStripText(info, connected);
+  const resetCell = $("#stripResetCell");
+  const resetVal = $("#stripReset");
+  if (resetCell) {
+    resetCell.hidden = reset === null;
+    resetCell.title = reset ? reset.title : "";
+  }
+  if (resetVal) {
+    resetVal.textContent = reset ? reset.text : "—";
+    resetVal.className = reset && reset.bad ? "bad" : "";
+    resetVal.title = reset ? reset.title : "";
+  }
   const strip = $("#devStatusStrip");
   if (strip) {
     strip.classList.toggle("flash-hidden", flashText === null);
     strip.classList.toggle("wifi-hidden", wifiText === null);
+    strip.classList.toggle("reset-hidden", reset === null);
   }
   if (otaBusy()) {
     uptime.textContent = t("ui.ota_running_badge");

@@ -117,6 +117,7 @@ export function loadApp(opts = {}) {
     // WS-793: 设备页状态条（WiFi 项三态由 renderStatusStrip 写在它们身上）。
     "#devStatusStrip", "#stripConn", "#stripUptime", "#stripHeap",
     "#stripFw", "#stripFlash", "#stripFlashValue", "#stripWifi", "#stripWifiValue",
+    "#stripResetCell", "#stripReset",
     // WS-831: 完整配置导出 / 导入按钮与隐藏文件框。
     "#btnBackupExport", "#btnBackupImport", "#btnConfigExport",
     "#btnConfigImport", "#configImportFile",
@@ -216,6 +217,7 @@ globalThis.__host = {
   // WS-793: WiFi 状态条三态。
   renderStatusStrip,
   wifiStripText,
+  resetStripText,
   // WS-831: 完整配置导出 / 导入入口（门控、草稿应用与零副作用用例）。
   collectPending,
   cfgStatusView,

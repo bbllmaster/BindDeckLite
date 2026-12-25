@@ -1182,6 +1182,7 @@
   "ui.strip_connection": "Link",
   "ui.strip_flash": "Flash",
   "ui.strip_heap": "Free heap",
+  "ui.strip_reset_wdt_title": "Device keeps rebooting; check pins, power, and watchdog configuration",
   "ui.strip_uptime": "Uptime",
   "ui.strip_wifi": "WiFi",
   "ui.sys_card": "Health",
